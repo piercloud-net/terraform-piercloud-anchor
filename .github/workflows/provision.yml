@@ -240,6 +240,7 @@ jobs:
           REPO_SCOPE_IMG_AUTO_UPDATES: ${{ vars.IMG_AUTO_UPDATES != '' }}
           REPO_SCOPE_IMG_UPDATE_SOAK_HOURS: ${{ vars.IMG_UPDATE_SOAK_HOURS != '' }}
           REPO_SCOPE_MANAGED_TENANT: ${{ vars.MANAGED_TENANT != '' }}
+          REPO_SCOPE_EXTRA_ALLOWED_SOURCE_IPS: ${{ secrets.EXTRA_ALLOWED_SOURCE_IPS != '' }}
         run: |
           set -euo pipefail
           TENANT_INPUT="${TENANT_INPUT:-}"
@@ -491,6 +492,49 @@ jobs:
             exit 1
           fi
           echo "Tenant-environment binding ok."
+
+      - name: Extra admitted tang sources (ADD-before-move) shape check
+        id: extra-ips
+        env:
+          EXTRA_ALLOWED_SOURCE_IPS: ${{ secrets.EXTRA_ALLOWED_SOURCE_IPS }}
+        run: |
+          set -euo pipefail
+          # ADD-before-move (docs/usage.md section 7, docs/dr.md "Stale binding"):
+          # the :80 tang allowlist admits ADDITIONAL main-box addresses beside the
+          # primary MAIN_BOX_IPV4/32, so a replacement host can 'clevis luks bind'
+          # while the outgoing host keeps unlocking. Per-anchor and
+          # environment-scoped on a managed run (#204): a repository-level copy
+          # makes the banner's repo-scope step refuse the dispatch.
+          # Shape: bare IPv4/IPv6 addresses, comma- or space-separated. No
+          # prefixes — the module appends /32 or /128 itself (main.tf,
+          # local.extra_ingress_rules). Parsed with Python's ipaddress, never
+          # tokenized by hand (docs/verification.md rule), so an entry the module
+          # would reject is refused HERE, before the approval tap is spent, and
+          # never after the device card. Values are never printed (public log,
+          # public-safety deny-list: address inventory).
+          python3 -I - <<'PY'
+          import ipaddress, json, os, sys
+
+          raw = os.environ.get("EXTRA_ALLOWED_SOURCE_IPS", "")
+          entries = [e for e in raw.replace(",", " ").split() if e]
+          admitted = []
+          for position, entry in enumerate(entries, start=1):
+              if "/" in entry:
+                  print("::error::EXTRA_ALLOWED_SOURCE_IPS entry %d carries a prefix; give bare addresses (the module appends /32 or /128)." % position)
+                  sys.exit(1)
+              try:
+                  ipaddress.ip_address(entry)
+              except ValueError:
+                  print("::error::EXTRA_ALLOWED_SOURCE_IPS entry %d is not an IPv4/IPv6 address - refusing before the device card." % position)
+                  sys.exit(1)
+              admitted.append(entry)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write("json=" + json.dumps(admitted) + "\n")
+          if admitted:
+              print("Extra admitted tang source addresses: %d entr%s (ADD-before-move: the primary main-box address stays admitted)." % (len(admitted), "y" if len(admitted) == 1 else "ies"))
+          else:
+              print("No extra admitted tang source addresses: the single main-box allowlist is unchanged (default).")
+          PY
 
       - name: Red-banner acknowledge gate (C-E, no-GitHub path)
         if: needs.visibility-banner.outputs.workflows_changed == 'true'
@@ -1158,6 +1202,9 @@ jobs:
           TF_VAR_server_id: ${{ env.SERVER_ID }}
           TF_VAR_scp_user_id: ${{ env.SCP_USER_ID_EFF }}
           TF_VAR_allow_main_box_ipv4: ${{ secrets.MAIN_BOX_IPV4 }}
+          # ADD-before-move (#297): extra main-box addresses admitted to tang
+          # TCP/80 beside the primary /32, validated before the device card.
+          TF_VAR_extra_allowed_source_ips: ${{ steps.extra-ips.outputs.json }}
         run: |
           set -euo pipefail
           # Secret values used here (environment-scoped on a managed run,
@@ -1190,6 +1237,8 @@ jobs:
           TF_VAR_server_id: ${{ env.SERVER_ID }}
           TF_VAR_scp_user_id: ${{ env.SCP_USER_ID_EFF }}
           TF_VAR_allow_main_box_ipv4: ${{ secrets.MAIN_BOX_IPV4 }}
+          # ADD-before-move (#297): the same validated set the plan ran with.
+          TF_VAR_extra_allowed_source_ips: ${{ steps.extra-ips.outputs.json }}
         run: |
           set -euo pipefail
           # ORDER IS LOAD-BEARING (live 2026-09-08): steady state MUST land

@@ -120,9 +120,16 @@ Keep the passphrase keyslot forever — it is the true root. Disk unlock uses NB
 
 Planned — check mode currently answers a skeleton; the full drift/orphan/retention/versions report lands with live M0. Design: one dispatch: retention-cap assertion + versions-behind notice. Under S1 there is nothing to keep alive (no stored tokens) — missed months degrade visibility, never availability. Until it lands, compare the anchor's policy in SCP → Firewall against the last run summary by eye.
 
-## 7. Tenant move: `mode=update-ip` (ADD-before-move)
+## 7. Main-box move: ADD-before-move (`EXTRA_ALLOWED_SOURCE_IPS`)
 
-Planned — the mode currently answers a skeleton; ADD-before-move enforcement lands with live M0. Design: main box moved and its IP changed? Dispatch `mode=update-ip` with `add_ipv4`/`add_ipv6` (optional `remove_ipv4`): the new IP is ADDED first, the old kept during transition, removed only after confirmed boot. Move requests arrive with the new IP; you dispatch the update-ip yourself — a batch move = N per-run approvals, never one shared token. Until it lands, open a repo issue with the new IP and the operator updates the policy.
+Tang (`:80`) admits the primary main box (`MAIN_BOX_IPV4`) plus an optional extra set, so a box replacement keeps BOTH boxes unlocking through the overlap instead of cutting the outgoing one before the new one boots (the cutover lockout in [dr.md](dr.md)).
+
+1. Set `EXTRA_ALLOWED_SOURCE_IPS` on the anchor's environment — per-anchor by nature; a repository-level copy makes the banner's repo-scope step refuse the dispatch. Value: the additional boxes' bare IPv4/IPv6 addresses, comma- or space-separated, no prefixes (`198.51.100.20`).
+2. Dispatch `mode=apply` (managed: `tenant` + `anchor_ref`). The run validates the set BEFORE the device card — a malformed or prefixed entry spends no approval tap, the error names the entry position only, and the addresses are never printed (public log) — then adds one `INGRESS TCP/80` rule per address beside the primary `/32`. `:443`, SSH and the SCP API are untouched: the extra set is tang only, which is all `clevis luks bind`/`regen` needs.
+3. Bind or unlock the new box (§5) while the outgoing box still unlocks.
+4. After the move, put the new box in the primary slot: set `MAIN_BOX_IPV4` to its address, clear `EXTRA_ALLOWED_SOURCE_IPS`, dispatch `mode=apply` once more — the outgoing address is gone and `:80` carries a single `/32` again.
+
+The single-mode wrapper `mode=update-ip` (`add_ipv4`/`add_ipv6`/`remove_ipv4`) is still a skeleton; its ADD-before-move enforcement lands with live M0, so the two dispatches above are the supported path today (a batch move = N dispatches, never one shared token).
 
 ## 8. Destroy: `mode=destroy` (policy + attachment ONLY)
 
