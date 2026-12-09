@@ -522,12 +522,25 @@ jobs:
               if "/" in entry:
                   print("::error::EXTRA_ALLOWED_SOURCE_IPS entry %d carries a prefix; give bare addresses (the module appends /32 or /128)." % position)
                   sys.exit(1)
+              if "%" in entry:
+                  print("::error::EXTRA_ALLOWED_SOURCE_IPS entry %d carries an IPv6 zone/scope id; give the bare address (the module refuses a scoped one)." % position)
+                  sys.exit(1)
               try:
                   ipaddress.ip_address(entry)
               except ValueError:
                   print("::error::EXTRA_ALLOWED_SOURCE_IPS entry %d is not an IPv4/IPv6 address - refusing before the device card." % position)
                   sys.exit(1)
               admitted.append(entry)
+          # Mask BEFORE the plan can print it: 'tofu plan' renders each extra
+          # source as an explicit "/32"/"/128" attribute, and HCL-derived
+          # strings are never auto-masked, so the bare address is masked here
+          # (same job, so the redaction covers the plan AND apply steps —
+          # masks are job-lifetime, and a masked bare address is redacted
+          # inside the longer rule string). Mask-before-print, per
+          # docs/security-posture.md; the addresses are the public-safety
+          # deny-list's "address inventory".
+          for entry in admitted:
+              print("::add-mask::" + entry)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write("json=" + json.dumps(admitted) + "\n")
           if admitted:
