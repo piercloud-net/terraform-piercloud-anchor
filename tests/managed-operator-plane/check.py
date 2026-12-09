@@ -195,6 +195,12 @@ GATED_NAMES = {
         "RECORDING_WITNESS_ENDPOINT", "RECORDING_WITNESS_BUCKET",
         "RECORDING_WITNESS_AUDIT_PREFIX", "RECORDING_WITNESS_RECORDINGS_PREFIX",
         "RECORDING_WITNESS_KEY_ID", "RECORDING_WITNESS_KEY",
+        # Issue #297: the ADD-before-move set of extra main-box addresses
+        # admitted to tang TCP/80 (a box replacement keeps the outgoing address
+        # admitted until the new one boots). Per-anchor by nature: it names the
+        # one host that is moving, so it is environment-scoped on a managed run
+        # and a repository-level copy makes the banner refuse the dispatch.
+        "EXTRA_ALLOWED_SOURCE_IPS",
     ],
     "vars": [
         "ANCHOR_ROLE", "STATUS_PULLER", "ORIGIN_CA_CERT_PEM",
@@ -246,7 +252,9 @@ WORKFLOW_KEYS = {"name", "run-name", "on", "concurrency", "permissions", "jobs"}
 # GITHUB_ENV / GITHUB_PATH ahead of them.
 PINNED_STEPS = [
     (PREFLIGHT_STEP, "a458a87c5a790ee8a3e160dec75d6dc8dda09075d542f6f762fff7de42e7e46a"),
-    (SCOPE_STEP, "6269abc691d998a9fff6d88951b7db8fc66cb462dd5351e03c020a4e3de74622"),
+    # #297: the probe set gained EXTRA_ALLOWED_SOURCE_IPS (the ADD-before-move
+    # tang set); the step body is unchanged, only its env table grew.
+    (SCOPE_STEP, "61008efb28999a2ce93277574b911bbb8af61820fed08a57be2cf2d6088d9e21"),
 ]
 # Managed alias = the validated tenant input: a managed run never reaches the
 # TENANT_USER read, so the form is allowed in any job.
