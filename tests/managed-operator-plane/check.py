@@ -207,6 +207,7 @@ GATED_NAMES = {
         "RECORDING_WITNESS_RENOTIFY_SECONDS", "RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS",
         "RECORDING_WITNESS_QUIET_SIGNATURE", "RECORDING_WITNESS_ACK_IDENTITIES",
         "RECORDING_WITNESS_COLD_START_SECONDS", "RECORDING_WITNESS_SWEEP_SECONDS",
+        "RECORDING_WITNESS_PAUSED",
         "OS_AUTO_UPDATES", "OS_AUTO_REBOOT_TIME",
         "IMG_AUTO_UPDATES", "IMG_UPDATE_SOAK_HOURS",
     ],
@@ -254,7 +255,9 @@ PINNED_STEPS = [
     (PREFLIGHT_STEP, "a458a87c5a790ee8a3e160dec75d6dc8dda09075d542f6f762fff7de42e7e46a"),
     # #297: the probe set gained EXTRA_ALLOWED_SOURCE_IPS (the ADD-before-move
     # tang set); the step body is unchanged, only its env table grew.
-    (SCOPE_STEP, "61008efb28999a2ce93277574b911bbb8af61820fed08a57be2cf2d6088d9e21"),
+    # #299: the probe set gained RECORDING_WITNESS_PAUSED (the recorded witness
+    # pause); again only the env table grew.
+    (SCOPE_STEP, "e2a2e7f89a129fe256bf359059b0bcd1897cd4714e576406a07ed2200f58439b"),
 ]
 # Managed alias = the validated tenant input: a managed run never reaches the
 # TENANT_USER read, so the form is allowed in any job.

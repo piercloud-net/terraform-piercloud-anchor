@@ -81,6 +81,16 @@ Every `mode=apply` in this file (§4 and §5) is a managed dispatch (`tenant` + 
 - [ ] No key material in state/plan (CI key-material grep + the provisioning script's own assertion); the thumbprint is saved in the password manager.
 - [ ] Firewall shape: main box + the platform edge only, `:80` tang + ACME (main box + Cloudflare edge ranges), `:443` the CloudFront origin-facing prefixes + main-box `/32` (A2; no main-box IPv6 rule — the Caddy bypass is v4-only), egress ACCEPT-all, no SSH left open.
 
+### Operator apply from a tip (#299)
+
+A managed apply converges from a tip only: the ungated banner job's `Dev-tip preflight` refuses a mutating dispatch (any mode but `check`) unless the dispatched commit is the origin/dev tip or the origin/main tip at dispatch time. An apply runs like this:
+
+- [ ] Cut an annotated release-shaped tag (`v0.1.0-<YYYYMMDD>.dev<N>`) at the exact tip being deployed. The `pier` environment's deployment policy admits release tags only.
+- [ ] **T1**: `tools/tang-client-check.sh --ssh <user@client> --url http://anchor-01-<tenant>.piercloud.net --device <luks-dev> ...` from the operator side prints `PASS`. Record its `signing-set sha256:…` digest; never record the thumbprints. Never apply onto a tang that already fails its client.
+- [ ] A red banner is expected for a dev tip. Dispatch with `acknowledge_changed_workflows=true` only after `tools/banner-match.sh <tag> --card-count <N>` prints `MATCH`. MATCH means the card's files equal exactly the files of the merged dev PRs since main's merge base. Paste its output into the PR. Anything else is a stop.
+- [ ] Approve the device card (§5) only when the card's head SHA is that tip.
+- [ ] **T4**: the same check with `--expect <the T1 digest>` prints `ok signing-set unchanged` and `PASS`. Then confirm the Gatus tang row is green.
+
 ### Concurrency lane / tenant environment (`provision.yml`)
 
 - [ ] **Managed lane**: dispatch with `tenant=<env>` **and** `anchor_ref=<ref>`; the run serializes in the `anchor-<ref>` lane, the ungated-banner preflight passes, the tenant-environment binding check passes (the environment carries `MANAGED_TENANT=<env>`), and the device-flow / `anchor-dns` jobs deploy under `<env>` (the environment's deployment activity names the run).
