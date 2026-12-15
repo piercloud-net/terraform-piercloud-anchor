@@ -62,7 +62,7 @@ command -v python3 >/dev/null 2>&1 || { printf 'FAIL python3 is required\n'; exi
 
 pass=0
 fail=0
-MIN_CHECKS=269
+MIN_CHECKS=294
 ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
 is()  { # $1 label, $2 expected, $3 actual
@@ -269,7 +269,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the client stopped at its body cap (huge mode)
 
     def do_GET(self):
         if not self.path.startswith("/api/"):
@@ -285,10 +288,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if mode == "empty":
             self._send(200, b"[]")
             return
+        with open(os.path.join(work, "status.lastpath"), "w", encoding="utf-8") as handle:
+            handle.write(self.path)
         rows = rows_from_fragment()
         if mode.startswith("drop:"):
             drop = mode.split(":", 1)[1]
             rows = [row for row in rows if row["name"] != drop]
+        # heavy: Gatus's 50 results per endpoint (~90 KiB for these rows),
+        # one result when the query pages them (pageSize=1, #299).
+        # huge: over the 1 MiB statuses cap even at one result per endpoint.
+        if mode in ("heavy", "huge"):
+            one = "pageSize=1" in self.path
+            pad = "x" * (1100000 if mode == "huge" else 1000)
+            for row in rows:
+                row["results"] = [{"success": True, "pad": pad}] * (1 if one else 50)
         self._send(200, json.dumps(rows).encode("utf-8"))
 
     def do_POST(self):
@@ -300,7 +313,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "yes" if self.headers.get("Authorization") else "no",
             )).encode("utf-8"))
             handle.write(body + b"\n---\n")
-        self._send(200, b"")
+        # ntfy.code: the answer ntfy gives (default 200); a refused push is
+        # still logged above as an attempt.
+        try:
+            code = int(open(os.path.join(work, "ntfy.code"), "r", encoding="utf-8").read().strip())
+        except (OSError, ValueError):
+            code = 200
+        self._send(code, b"")
 
 
 server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
@@ -743,6 +762,78 @@ cmp -s "$FRAGMENT" "$CASE/accepted.yaml" && ok "accept: fragment restored to las
 cmp -s "${FRAGMENT}.last-good" "$CASE/accepted.yaml" && ok "accept: .last-good holds the accepted fragment" || bad "accept: .last-good holds the accepted fragment"
 has "accept: rejection notice pushed" "$(notices)" "candidate rejected"
 is "accept: rejected entries are not committed" "2" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["tenant"]["entries"]))' "$STATE")"
+printf 'ok\n' >"${WORK}/status.mode"
+
+# ---- (g1) #299: the statuses acceptance pages results and has its own cap --
+new_case heavy
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid-two >"$CASE/tenant.json"
+set_topic
+seed_once
+printf 'heavy\n' >"${WORK}/status.mode"
+rc="$(pull_rc)"
+is "heavy statuses: the candidate is accepted" "0" "$rc"
+has "heavy statuses: acceptance asks for one result per endpoint" "$(cat "${WORK}/status.lastpath")" "page=1&pageSize=1"
+is "heavy statuses: no rejection notice" "" "$(notices)"
+# The tooth: the same heavy body without the query is over 64 KiB, so the
+# pre-#299 code (manifest cap, no query) rejected it.
+heavy_full="$(python3 -c 'import sys, urllib.request; print(len(urllib.request.urlopen("http://127.0.0.1:%s/api/v1/endpoints/statuses" % sys.argv[1]).read()))' "$PORT")"
+[ "$heavy_full" -gt 65536 ] && ok "heavy statuses: the unpaged body is over the 64 KiB manifest cap ($heavy_full B)" || bad "heavy statuses: the unpaged body is over the 64 KiB manifest cap ($heavy_full B)"
+new_case huge
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid-two >"$CASE/tenant.json"
+set_topic
+seed_once
+pull_rc >/dev/null
+cp "$FRAGMENT" "$CASE/accepted.yaml"
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+printf 'huge\n' >"${WORK}/status.mode"
+rc="$(pull_rc)"
+is "huge statuses: rejected candidate exits 1" "1" "$rc"
+has "huge statuses: the page names the real reason" "$(notices)" "statuses body over 1048576 bytes"
+is "huge statuses: one rejection page" "1" "$(notices | grep -c 'candidate rejected')"
+rc="$(pull_rc)"
+is "huge statuses: the same candidate rejected again exits 1" "1" "$rc"
+is "huge statuses: the same candidate is not re-paged" "1" "$(notices | grep -c 'candidate rejected')"
+has "huge statuses: the repeat is logged" "$(cat "$CASE/stderr.log")" "rejected again (already paged)"
+printf 'drop:blog\n' >"${WORK}/status.mode"
+rc="$(pull_rc)"
+is "huge statuses: a different reason for the same candidate stays one incident" "1" "$(notices | grep -c 'candidate rejected')"
+printf 'ok\n' >"${WORK}/status.mode"
+rc="$(pull_rc)"
+is "huge statuses: the candidate accepted later exits 0" "0" "$rc"
+has "huge statuses: the acceptance resolves the incident" "$(notices)" "candidate accepted again"
+is "huge statuses: the resolved incident clears rejected_hash" "" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("rejected_hash",""))' "$STATE")"
+printf 'ok\n' >"${WORK}/status.mode"
+# #299 review F1: a refused page (429) is not delivered, so it is retried.
+new_case refused
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid-two >"$CASE/tenant.json"
+set_topic
+seed_once
+pull_rc >/dev/null
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+printf 'huge\n' >"${WORK}/status.mode"
+printf '429\n' >"${WORK}/ntfy.code"
+pull_rc >/dev/null
+is "refused page: the 429 attempt is made" "1" "$(notices | grep -c 'candidate rejected')"
+is "refused page: a refused page records no delivery" "" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("rejected_hash",""))' "$STATE")"
+has "refused page: the refusal is logged" "$(cat "$CASE/stderr.log")" "ntfy push refused: HTTP 429"
+rm -f "${WORK}/ntfy.code"
+pull_rc >/dev/null
+is "refused page: the next run retries and delivers" "2" "$(notices | grep -c 'candidate rejected')"
+pull_rc >/dev/null
+is "refused page: a delivered page is not repeated" "2" "$(notices | grep -c 'candidate rejected')"
+# #299 review F2: the candidate withdrawn (manifests back to the accepted
+# render) ends the incident on the identical-bytes path; the same candidate
+# offered again later is a new incident and pages again.
+printf 'ok\n' >"${WORK}/status.mode"
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid-two >"$CASE/tenant.json"
+rc="$(pull_rc)"
+is "withdrawn: the accepted render exits 0" "0" "$rc"
+has "withdrawn: the identical-bytes path resolves the incident" "$(notices)" "rejection resolved"
+is "withdrawn: rejected_hash is cleared" "" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("rejected_hash",""))' "$STATE")"
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+printf 'huge\n' >"${WORK}/status.mode"
+pull_rc >/dev/null
+is "withdrawn: the same candidate offered again pages again" "3" "$(notices | grep -c 'candidate rejected')"
 printf 'ok\n' >"${WORK}/status.mode"
 
 # ---- (g2) crash window: an unaccepted in-place candidate is re-gated -------

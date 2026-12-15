@@ -137,6 +137,14 @@ Then dispatch `provision.yml` `mode=apply` (a managed dispatch with `tenant` + `
 
 Rotate the key in the B2 console, update the secrets on the anchor's GitHub environment, re-dispatch. Retire by deleting the six secrets and re-dispatching.
 
+## Pausing it (#299)
+
+Set the non-secret variable `RECORDING_WITNESS_PAUSED=1` on the anchor's GitHub environment, then re-dispatch. The variable must live on the environment: a repository-level copy makes the banner refuse the managed dispatch. The secrets stay where they are. The witness is still installed, but the run disables and stops its timer, after letting an in-flight run finish. It runs no acceptance and sends no pages.
+
+The pause is never silent. A status row `recording witness paused` (group `anchor`, no heartbeat, no alert) shows one red result naming the variable. The variable itself is the record of what was stopped.
+
+To resume, delete the variable and re-dispatch. That runs the normal install and acceptance, and the row goes away. Any value other than unset or `1` refuses the run.
+
 ## What this witness is and is not (honest claim)
 
 - **Detection, not prevention.** It detects gaps, stale heartbeats, completer lag and hidden objects (delete markers) from metadata. It cannot stop a suppression.

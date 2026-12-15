@@ -2316,6 +2316,69 @@ img_updater_disable() { # IMG_AUTO_UPDATES=off: remove the updater + the current
 }
 # --- END IMG UPDATER ---
 
+# --- BEGIN RECORDING WITNESS PAUSE (#299) ---
+# RECORDING_WITNESS_PAUSED=1 (a non-secret variable on the anchor's
+# environment) keeps the configured witness installed with its timer disabled
+# and stopped: no runs, no pages. The pause is never silent: a status row
+# "recording witness paused" (group anchor, no heartbeat, no alert) carries
+# one red result naming the variable. Deleting the variable and re-applying
+# resumes the witness (install + acceptance, the normal path) and the row goes.
+RECORDING_WITNESS_PAUSED_TOKEN_FILE="${RECORDING_WITNESS_PAUSED_TOKEN_FILE:-/etc/pc/recording-witness-paused.token}"
+RECORDING_WITNESS_PAUSED_ROW="recording witness paused"
+
+recording_witness_paused() { # 0 = paused, 1 = not paused; any other value refuses
+  case "${RECORDING_WITNESS_PAUSED:-}" in
+    "") return 1 ;;
+    1) return 0 ;;
+    *) die "bad RECORDING_WITNESS_PAUSED (want unset or 1) - refusing to guess whether the witness should run" ;;
+  esac
+}
+
+recording_witness_paused_item_add() { # paused + witness configured: a push token (0600, never printed) + the row
+  local dir tmp token
+  if ! recording_witness_paused || [ -z "${RECORDING_WITNESS_KEY:-}" ]; then
+    if recording_witness_paused; then log "RECORDING_WITNESS_PAUSED=1 but no witness is configured - nothing to pause"; fi
+    rm -f "$RECORDING_WITNESS_PAUSED_TOKEN_FILE"
+    return 0
+  fi
+  dir="$(dirname "$RECORDING_WITNESS_PAUSED_TOKEN_FILE")"
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  token="$(openssl rand -hex 32 2>/dev/null)" || die "could not generate the witness-pause push token (openssl rand)"
+  [[ "$token" =~ ^[0-9a-f]{64}$ ]] || die "witness-pause push token is not 64 lowercase hex - refusing to render it"
+  tmp="$(mktemp "${dir}/.wp-token.XXXXXX")"
+  printf '%s\n' "$token" >"$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$RECORDING_WITNESS_PAUSED_TOKEN_FILE"
+  # The pause holds from HERE, before the Gatus render and the puller (#299
+  # review F3): a run that dies later must not leave a "paused" row beside a
+  # timer that still runs. The witness section re-checks and pushes the row.
+  recording_witness_paused_timer_off
+  gatus_ext_items+=("$(printf '%s\n' "  - name: ${RECORDING_WITNESS_PAUSED_ROW}" "    group: anchor" "    token: \"${token}\"")")
+}
+
+recording_witness_paused_timer_off() { # disable + stop the witness timer, verified (no unit yet = nothing to stop)
+  systemctl disable --now pc-recording-witness.timer >/dev/null 2>&1 || true
+  [ "$(systemctl is-enabled pc-recording-witness.timer 2>/dev/null || true)" != enabled ] \
+    || die "recording witness pause: pc-recording-witness.timer is still enabled - refusing to report a pause that would not survive a reboot"
+  [ "$(systemctl is-active pc-recording-witness.timer 2>/dev/null || true)" != active ] \
+    || die "recording witness pause: pc-recording-witness.timer is still active - refusing to report a pause that is not one"
+  log "recording witness PAUSED by RECORDING_WITNESS_PAUSED=1 (#299): timer disabled and stopped"
+}
+
+recording_witness_paused_report() { # one red result on the paused row (the row says why; no alert is attached)
+  local key tok
+  key="$(img_gatus_key "$RECORDING_WITNESS_PAUSED_ROW")"
+  tok="$(cat "$RECORDING_WITNESS_PAUSED_TOKEN_FILE" 2>/dev/null || true)"
+  [ -n "$tok" ] || return 1
+  # error text, URI-encoded: "paused by RECORDING_WITNESS_PAUSED=1 (#299): the witness is not checking recordings"
+  curl -fsS --max-time 15 -X POST -K - -o /dev/null \
+    "http://127.0.0.1:${GATUS_PORT}/api/v1/endpoints/${key}/external?success=false&error=paused%20by%20RECORDING_WITNESS_PAUSED%3D1%20%28%23299%29%3A%20the%20witness%20is%20not%20checking%20recordings" <<WP_AUTH_EOF
+header = "Authorization: Bearer ${tok}"
+WP_AUTH_EOF
+}
+# --- END RECORDING WITNESS PAUSE ---
+
 # ---------------------------------------------------------------------------
 # a2) OS security updates + kernel reboot window (Lane A, #51; docs/updaters.md)
 # ---------------------------------------------------------------------------
@@ -2328,6 +2391,9 @@ os_updates_apply
 #    the shared gatus_ext_items before the Gatus render (IMG UPDATER span).
 # ---------------------------------------------------------------------------
 img_status_items_add
+
+# a4) The recording-witness pause row (#299; RECORDING WITNESS PAUSE span).
+recording_witness_paused_item_add
 
 # ---------------------------------------------------------------------------
 # b) thumbprint — the ONE value you must save
@@ -2848,6 +2914,13 @@ MAX_PLATFORM_HOSTS = 64
 MAX_URL_LEN = 200
 CLOCK_SKEW_SECONDS = 300
 DEFAULT_STATUS_URL = "http://127.0.0.1:8080/api/v1/endpoints/statuses"
+# The acceptance only needs the endpoint key set. Gatus's page/pageSize page
+# the per-endpoint RESULTS (every endpoint is still listed), so one result per
+# endpoint keeps the body ~260 B a row instead of ~9 KiB (50 results). The
+# statuses body has its own cap: the 64 KiB manifest cap rejected every
+# candidate once the box had ~9 rows of history (#299).
+STATUS_QUERY = "page=1&pageSize=1"
+MAX_STATUS_BODY = 1048576        # statuses API body cap (1 MiB)
 DEFAULT_NTFY_URL = "https://ntfy.sh"
 DEFAULT_ACCEPT_TIMEOUT = 90
 DEFAULT_ACCEPT_INTERVAL = 5
@@ -3732,9 +3805,16 @@ def notify(cfg, title, message):
             conn.request("POST", path, body=clip(message, 800).encode("utf-8"), headers=headers)
             response = conn.getresponse()
             response.read()
+            status = response.status
+            retry_after = response.getheader("Retry-After") or ""
         finally:
             conn.close()
-        return True
+        # Sent means a 2xx (#299 review): a refused push (429 budget, 5xx) is
+        # not delivered, so a caller that records delivery retries next run.
+        if 200 <= status < 300:
+            return True
+        log("ntfy push refused: HTTP %d%s" % (status, (" (Retry-After %s)" % clip(retry_after, 20)) if retry_after else ""))
+        return False
     except (OSError, http.client.HTTPException) as exc:
         log("ntfy push failed: %s" % clip(exc, 200))
         return False
@@ -3746,6 +3826,16 @@ def notify(cfg, title, message):
 # ---------------------------------------------------------------------------
 # local Gatus statuses API acceptance
 # ---------------------------------------------------------------------------
+def statuses_url(url):
+    """The status URL with the one-result-per-endpoint query (#299), unless the
+    configured URL already pins its own pageSize."""
+    parts = urllib.parse.urlsplit(url)
+    if "pageSize" in urllib.parse.parse_qs(parts.query):
+        return url
+    query = (parts.query + "&" if parts.query else "") + STATUS_QUERY
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+
+
 def http_get_json(url, timeout=10):
     parts = urllib.parse.urlsplit(url)
     if parts.scheme == "http":
@@ -3761,11 +3851,11 @@ def http_get_json(url, timeout=10):
     try:
         conn.request("GET", path)
         response = conn.getresponse()
-        body = response.read(MAX_BODY + 1)
+        body = response.read(MAX_STATUS_BODY + 1)
         if response.status != 200:
             raise OSError("HTTP %d" % response.status)
-        if len(body) > MAX_BODY:
-            raise OSError("statuses body over %d bytes" % MAX_BODY)
+        if len(body) > MAX_STATUS_BODY:
+            raise OSError("statuses body over %d bytes" % MAX_STATUS_BODY)
     finally:
         conn.close()
     return json.loads(body.decode("utf-8"))
@@ -3778,12 +3868,14 @@ def status_key_present(group, name, have):
     return ("", composite) in have or ("__key__", composite) in have
 
 
-def acceptance_ok(cfg, expected):
+def acceptance_check(cfg, expected):
+    """(accepted, reason): reason names why the last attempt failed (#299)."""
     deadline = time.monotonic() + cfg.accept_timeout
     last = "no attempt"
+    url = statuses_url(cfg.status_url)
     while True:
         try:
-            doc = http_get_json(cfg.status_url)
+            doc = http_get_json(url)
             have = set()
             for item in doc if isinstance(doc, list) else []:
                 if not isinstance(item, dict):
@@ -3798,15 +3890,17 @@ def acceptance_ok(cfg, expected):
             missing = ["%s/%s" % (group or "-", name) for group, name in expected
                        if not status_key_present(group, name, have)]
             if not missing:
-                return True
+                return True, ""
             last = "missing from the statuses API: %s" % ", ".join(missing[:8])
+            if len(missing) > 8:
+                last += " (+%d more)" % (len(missing) - 8)
         except (OSError, ValueError, http.client.HTTPException) as exc:
-            last = "statuses API unavailable: %s" % type(exc).__name__
+            last = "statuses API unavailable: %s: %s" % (type(exc).__name__, clip(exc, 160))
         if time.monotonic() >= deadline:
             break
         time.sleep(cfg.accept_interval)
     log("post-install acceptance failed: %s" % last)
-    return False
+    return False, last
 
 
 # ---------------------------------------------------------------------------
@@ -3929,6 +4023,13 @@ def run_pull(cfg):
     last_good = cfg.fragment + ".last-good"
     if current == candidate and state.get("rendered_hash") == candidate_hash:
         log("fragment unchanged (identical bytes) - no write")
+        # A rejected candidate is no longer offered and the live fragment is
+        # the accepted one: that incident is over (#299 review). Clearing it
+        # here means the same candidate offered again later pages again.
+        if state.get("rejected_hash"):
+            if notify(cfg, "gatus puller: rejection resolved",
+                      "the live fragment is the accepted one; the rejected candidate is no longer pending"):
+                state.pop("rejected_hash", None)
         commit_channel_state(state, outcome)
         state["rendered_hash"] = candidate_hash
         state["updated_at"] = utc_stamp()
@@ -3951,7 +4052,8 @@ def run_pull(cfg):
         except OSError as exc:
             raise PullError("cannot write %s: %s" % (cfg.fragment, exc))
         log("fragment written (%d row(s))" % len(expected))
-    if not acceptance_ok(cfg, expected):
+    accepted, reason = acceptance_check(cfg, expected)
+    if not accepted:
         restored = False
         previous = read_text(last_good)
         if previous is not None:
@@ -3960,12 +4062,23 @@ def run_pull(cfg):
                 restored = True
             except OSError as exc:
                 log("could not restore the last-good fragment: %s" % exc)
-        notify(cfg, "gatus puller: candidate rejected by local Gatus",
-               "the rendered fragment did not appear in the local statuses API within %ds; "
-               "last-good restore: %s" % (cfg.accept_timeout, "yes" if restored else "no"))
+        # One page per rejected candidate (#299): the same candidate bytes
+        # rejected again on the next timer run are the same incident, logged
+        # but not re-paged. A new candidate, or this one accepted later, ends it.
+        if state.get("rejected_hash") == candidate_hash:
+            log("candidate %s rejected again (already paged): %s" % (candidate_hash[:19], reason))
+        elif notify(cfg, "gatus puller: candidate rejected by local Gatus",
+                    "the rendered fragment was not accepted by the local statuses API within %ds: %s; "
+                    "last-good restore: %s" % (cfg.accept_timeout, reason, "yes" if restored else "no")):
+            state["rejected_hash"] = candidate_hash
         state["updated_at"] = utc_stamp()
         save_state(cfg.state, state)
         return 1
+    if state.get("rejected_hash"):
+        # The resolution is a page too: retried next run until it is delivered.
+        if notify(cfg, "gatus puller: candidate accepted again",
+                  "the local statuses API accepts the rendered fragment again (%d row(s))" % len(expected)):
+            state.pop("rejected_hash", None)
     old_names = set(state.get("last_tenant_names") or [])
     # D13: the tenant-side row set = public entries only (shared/private entries
     # render no row) plus the derived `shared (gate)` row when present — the
@@ -9756,6 +9869,19 @@ print("0 s off" if seconds == 0 else ("%d s behind" % seconds if value < 0 else 
   esac
 }
 
+recording_witness_pause() { # RECORDING_WITNESS_PAUSED=1: timer disabled + stopped, no acceptance run, the row says so (#299)
+  # Again after the install (it enables the timer), then let a run already
+  # in flight finish (bounded); none starts after it.
+  recording_witness_paused_timer_off
+  recording_witness_wait_idle
+  log "recording witness PAUSED by RECORDING_WITNESS_PAUSED=1 (#299): installed, timer disabled and stopped, no acceptance run, no pages. Delete the variable and re-apply to resume."
+  if recording_witness_paused_report; then
+    log "recording witness pause: the status row '${RECORDING_WITNESS_PAUSED_ROW}' shows the pause"
+  else
+    log "WARNING: recording witness pause: could not push the paused result to the status row '${RECORDING_WITNESS_PAUSED_ROW}' - the pause holds, but the row is not showing it yet"
+  fi
+}
+
 recording_witness_disable() { # remove a previously installed component
   if [ ! -e "$RECORDING_WITNESS_SERVICE" ] && [ ! -e "$RECORDING_WITNESS_TIMER" ] && [ ! -e "$RECORDING_WITNESS_SBIN" ] && [ ! -e "$RECORDING_WITNESS_ENV_FILE" ]; then
     return 0
@@ -9913,7 +10039,11 @@ case "$(recording_witness_state)" in
   on)
     log "Installing the list-only recording-completeness witness (B2 metadata checks)"
     recording_witness_install
-    recording_witness_accept
+    if recording_witness_paused; then
+      recording_witness_pause
+    else
+      recording_witness_accept
+    fi
     ;;
   partial)
     witness_problem="$(recording_witness_config_problem)"

@@ -268,7 +268,7 @@ fail=0
 # CI ships shellcheck and runs the tooth), so the effective floor subtracts
 # the recorded skip (functional round-2 LOW: a 473-pass no-shellcheck run
 # hard-failed the 474 floor).
-MIN_CHECKS=1185
+MIN_CHECKS=1214
 SHELLCHECK_SKIPPED=0
 ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
@@ -8684,6 +8684,77 @@ else
 fi
 if recording_witness_disable; then ok "disable is idempotent"; else bad "second disable failed"; fi
 
+# ---- (h2) #299 the recorded pause: timer disabled + stopped, no acceptance,
+# a visible row pushed red. Runs the real PAUSE span + the real
+# recording_witness_pause from the witness span, in subshells with stubs.
+has()   { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1 (missing: $3)" ;; esac; }
+lacks() { case "$2" in *"$3"*) bad "$1 (unexpected: $3)" ;; *) ok "$1" ;; esac; }
+PAUSE_BEGIN='# --- BEGIN RECORDING WITNESS PAUSE (#299) ---'
+PAUSE_END='# --- END RECORDING WITNESS PAUSE ---'
+for marker in "$PAUSE_BEGIN" "$PAUSE_END"; do
+  [ "$(grep -cxF -- "$marker" "$PROVISION" || true)" = "1" ] || bad "pause: marker '$marker' is not unique"
+done
+awk -v b="$PAUSE_BEGIN" -v e="$PAUSE_END" '$0 == e { f = 0 } f { print } $0 == b { f = 1 }' "$PROVISION" >"${WORK}/pause.src"
+sed -n '/^img_gatus_key() {/,/^}/p' "$PROVISION" >>"${WORK}/pause.src"
+PAUSE_DIR="${WORK}/pause"
+mkdir -p "$PAUSE_DIR"
+pause_case() { # $1 = RECORDING_WITNESS_PAUSED, $2 = what is-enabled answers; runs item_add then (paused) the pause
+  : >"${PAUSE_DIR}/log"
+  (
+    # shellcheck disable=SC1091
+    source "${WORK}/pause.src"
+    GATUS_PORT=8080
+    RECORDING_WITNESS_PAUSED_TOKEN_FILE="${PAUSE_DIR}/etc/recording-witness-paused.token"
+    RECORDING_WITNESS_PAUSED="$1"
+    RECORDING_WITNESS_KEY="key-sentinel"
+    PAUSE_IS_ENABLED="$2"
+    systemctl() {
+      printf 'systemctl %s\n' "$*" >>"${PAUSE_DIR}/log"
+      case "$1" in is-enabled) printf '%s\n' "$PAUSE_IS_ENABLED" ;; is-active|show) printf 'inactive\n' ;; esac
+      return 0
+    }
+    # The stub logs argv, then stdin with the token redacted.
+    pause_redact='s/earer [0-9a-f]\{64\}/earer <64hex>/'
+    curl() { printf 'curl %s\n' "$*" >>"${PAUSE_DIR}/log"; sed "$pause_redact" >>"${PAUSE_DIR}/log"; return 0; }
+    gatus_ext_items=()
+    recording_witness_paused_item_add
+    printf '%s\n' "${gatus_ext_items[@]}" >"${PAUSE_DIR}/items"
+    if recording_witness_paused; then recording_witness_pause; fi
+  ) >"${PAUSE_DIR}/out" 2>&1
+}
+pause_rc=0; pause_case 1 disabled || pause_rc=$?
+is "pause: a paused run completes" "0" "$pause_rc"
+has "pause: the row is rendered" "$(cat "${PAUSE_DIR}/items")" "  - name: recording witness paused"
+has "pause: the row sits in group anchor" "$(cat "${PAUSE_DIR}/items")" "    group: anchor"
+lacks "pause: the row has no heartbeat (nothing pushes it again)" "$(cat "${PAUSE_DIR}/items")" "heartbeat"
+lacks "pause: the row has no alert (the pause pages nobody)" "$(cat "${PAUSE_DIR}/items")" "alerts"
+grep -qE '^[0-9a-f]{64}$' "${PAUSE_DIR}/etc/recording-witness-paused.token" && ok "pause: the push token is 64 hex" || bad "pause: the push token is 64 hex"
+is "pause: the push token is 0600" "600" "$(stat -c %a "${PAUSE_DIR}/etc/recording-witness-paused.token" 2>/dev/null)"
+has "pause: the timer is disabled and stopped" "$(cat "${PAUSE_DIR}/log")" "systemctl disable --now pc-recording-witness.timer"
+is "pause: the timer is stopped twice (before the render, after the install)" "2" "$(grep -c 'systemctl disable --now pc-recording-witness.timer' "${PAUSE_DIR}/log")"
+has "pause: the early stop is in the row step (before the Gatus render and the puller)" "$(sed -n '/^recording_witness_paused_item_add() {/,/^}/p' "$PROVISION")" "recording_witness_paused_timer_off"
+lacks "pause: no acceptance run starts the service" "$(cat "${PAUSE_DIR}/log")" "systemctl start"
+has "pause: the red result goes to the paused row" "$(cat "${PAUSE_DIR}/log")" "/api/v1/endpoints/anchor_recording-witness-paused/external?success=false&error=paused%20by%20RECORDING_WITNESS_PAUSED%3D1"
+has "pause: the push authenticates on stdin, not argv" "$(cat "${PAUSE_DIR}/log")" 'header = "Authorization: Bearer <64hex>"'
+lacks "pause: the token never reaches curl's argv" "$(grep '^curl ' "${PAUSE_DIR}/log")" "$(cat "${PAUSE_DIR}/etc/recording-witness-paused.token")"
+has "pause: the run log says how to resume" "$(cat "${PAUSE_DIR}/out")" "Delete the variable and re-apply to resume"
+pause_rc=0; pause_case 1 enabled || pause_rc=$?
+is "pause: a timer still enabled after the disable refuses" "1" "$pause_rc"
+has "pause: the refusal names the enabled timer" "$(cat "${PAUSE_DIR}/out")" "pc-recording-witness.timer is still enabled"
+pause_rc=0; pause_case yes disabled || pause_rc=$?
+is "pause: a value other than unset or 1 refuses" "1" "$pause_rc"
+has "pause: the refusal names the variable" "$(cat "${PAUSE_DIR}/out")" "bad RECORDING_WITNESS_PAUSED"
+pause_rc=0; pause_case "" disabled || pause_rc=$?
+is "pause: unpaused completes" "0" "$pause_rc"
+is "pause: unpaused renders no row" "" "$(cat "${PAUSE_DIR}/items")"
+[ ! -e "${PAUSE_DIR}/etc/recording-witness-paused.token" ] && ok "pause: unpaused removes the push token" || bad "pause: unpaused removes the push token"
+lacks "pause: unpaused touches no timer" "$(cat "${PAUSE_DIR}/log")" "pc-recording-witness.timer"
+witness_on_branch="$(awk '/^case "\$\(recording_witness_state\)" in$/ { f = 1 } f && /^  partial\)$/ { exit } f { print }' "$PROVISION")"
+has "pause: the on-branch pauses when paused" "$witness_on_branch" "if recording_witness_paused; then"
+has "pause: the on-branch calls the pause" "$witness_on_branch" "recording_witness_pause"
+has "pause: the on-branch still accepts when not paused" "$witness_on_branch" "recording_witness_accept"
+has "pause: the row is added before the Gatus render" "$(sed -n '/^img_status_items_add$/,/^# --- BEGIN GATUS EXTERNAL/p' "$PROVISION")" "recording_witness_paused_item_add"
+
 # ---- (i) run-once: ExecMainStatus mapping + invocation freshness + redaction ----
 mkdir -p "${WORK}/state"
 export RECORDING_WITNESS_STATE_DIR="${WORK}/state"
@@ -12643,7 +12714,8 @@ done
 # green behind a name grep.
 for witness_var in RECORDING_WITNESS_RENOTIFY_SECONDS RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS \
                    RECORDING_WITNESS_QUIET_SIGNATURE RECORDING_WITNESS_ACK_IDENTITIES \
-                   RECORDING_WITNESS_COLD_START_SECONDS RECORDING_WITNESS_SWEEP_SECONDS; do
+                   RECORDING_WITNESS_COLD_START_SECONDS RECORDING_WITNESS_SWEEP_SECONDS \
+                   RECORDING_WITNESS_PAUSED; do
   if grep -q "$witness_var" "${ROOT}/.github/workflows/provision.yml"; then
     ok "provision.yml carries $witness_var"
   else
@@ -12660,7 +12732,8 @@ export TENANT_USER="tenant-sentinel" ANCHOR_HOSTNAME="anchor-sentinel" STATUS_HO
   RECORDING_WITNESS_RENOTIFY_SECONDS="2400" RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS="172800" \
   RECORDING_WITNESS_QUIET_SIGNATURE="${SIGNATURE_SEED}" \
   RECORDING_WITNESS_ACK_IDENTITIES="${ACK_PASS}" \
-  RECORDING_WITNESS_COLD_START_SECONDS="7200" RECORDING_WITNESS_SWEEP_SECONDS="3600"
+  RECORDING_WITNESS_COLD_START_SECONDS="7200" RECORDING_WITNESS_SWEEP_SECONDS="3600" \
+  RECORDING_WITNESS_PAUSED="1"
 eval "$(sed -n 's/^  \(ENV_PREFIX=.*\)$/\1/p' "${ROOT}/.github/scripts/020-provision-anchor.sh")"
 eval "$ENV_PREFIX"
 is "020 ENV_PREFIX passes the renotify window through" "2400" "${RECORDING_WITNESS_RENOTIFY_SECONDS:-}"
@@ -12671,6 +12744,8 @@ is "020 ENV_PREFIX passes the quiet signature through" "${SIGNATURE_SEED}" "${RE
 is "020 ENV_PREFIX passes the acknowledged identity set through" "${ACK_PASS}" "${RECORDING_WITNESS_ACK_IDENTITIES:-}"
 is "020 ENV_PREFIX passes the cold-start window through" "7200" "${RECORDING_WITNESS_COLD_START_SECONDS:-}"
 is "020 ENV_PREFIX passes the sweep interval through" "3600" "${RECORDING_WITNESS_SWEEP_SECONDS:-}"
+# #299: the recorded pause reaches the box (an empty assignment would silently resume the witness).
+is "020 ENV_PREFIX passes the witness pause through" "1" "${RECORDING_WITNESS_PAUSED:-}"
 if grep -q 'tests/recording-witness/run-test.sh' "${ROOT}/.github/workflows/ci.yml"; then
   ok "ci.yml runs the recording-witness harness"
 else
