@@ -8,14 +8,20 @@
 #
 #   1. GET <tang-url>/adv from the client answers 200 with a JWS whose
 #      payload is a key set holding at least one signing (verify) key and at
-#      least one exchange (deriveKey) key;
+#      least one exchange (deriveKey) key, and `jose jws ver -a` verifies the
+#      JWS under ALL of its own verify keys (the check clevis makes);
 #   2. for every LUKS device given, every clevis tang token bound to that URL
 #      carries an advertisement whose signing-key thumbprint is in the
-#      server's current signing set, and whose exchange key (the JWE `kid`)
-#      the server still advertises.
+#      server's current, verified signing set, and whose exchange key (the JWE
+#      `kid`) the server still advertises;
+#   3. the real thing (default; --no-unlock skips it): `clevis luks pass`
+#      recovers that token's key through the tang server and `cryptsetup open
+#      --test-passphrase` accepts it for the token's keyslot - exactly what a
+#      boot does, minus the mapping. The recovered key moves through a pipe on
+#      the client only; it is never stored, printed or sent anywhere else.
 #
-# Nothing is written anywhere: one GET, `cryptsetup token export` (header
-# read) under `sudo -n`, and local hashing. No key material is printed: the
+# Nothing is written anywhere: one GET, LUKS header reads, one tang recovery
+# per token, all under `sudo -n` on the client. No key material is printed: the
 # output carries a digest of the server's signing-thumbprint set (compare it
 # before and after an apply) and per-device verdicts; `--show` adds the full
 # thumbprints to THIS console only (they are on the public-repo deny-list -
@@ -23,12 +29,12 @@
 #
 # Usage:
 #   tools/tang-client-check.sh --ssh <user@client> --url <http://tang-host> \
-#       --device <dev> [--device <dev> ...] [--expect <sha256:digest>] [--show]
+#       --device <dev> [--device <dev> ...] [--expect <sha256:digest>] [--show] [--no-unlock]
 #
 # Exit: 0 PASS, 1 FAIL (the check ran and failed), 2 usage / transport error.
 set -euo pipefail
 
-ssh_target="" url="" expect="" show=0
+ssh_target="" url="" expect="" show=0 unlock=1
 devices=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -37,6 +43,7 @@ while [ $# -gt 0 ]; do
     --device) devices+=("${2:-}"); shift 2 ;;
     --expect) expect="${2:-}"; shift 2 ;;
     --show) show=1; shift ;;
+    --no-unlock) unlock=0; shift ;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 0 ;;
     *) printf 'tang-client-check: unknown argument: %s\n' "$1" >&2; exit 2 ;;
   esac
@@ -52,10 +59,10 @@ done
 # The remote half: arguments travel as argv of a fixed script, never spliced
 # into its text. It prints one machine-readable line per finding.
 remote_rc=0
-remote_out="$(ssh -o BatchMode=yes -o ConnectTimeout=15 "$ssh_target" python3 - "$url" "$show" "${devices[@]}" <<'REMOTE_PY'
+remote_out="$(ssh -o BatchMode=yes -o ConnectTimeout=15 "$ssh_target" python3 - "$url" "$show" "$unlock" "${devices[@]}" <<'REMOTE_PY'
 import base64, hashlib, json, subprocess, sys, urllib.request
 
-url, show, devices = sys.argv[1], sys.argv[2] == "1", sys.argv[3:]
+url, show, unlock, devices = sys.argv[1], sys.argv[2] == "1", sys.argv[3] == "1", sys.argv[4:]
 
 def b64d(text):
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
@@ -84,7 +91,16 @@ try:
     with urllib.request.urlopen(url.rstrip("/") + "/adv", timeout=10) as resp:
         if resp.status != 200:
             raise OSError("HTTP %d" % resp.status)
-        server_sign, server_derive = split(adv_keys(json.loads(resp.read(65536))))
+        adv = json.loads(resp.read(65536))
+    keys = adv_keys(adv)
+    server_sign, server_derive = split(keys)
+    # The signature, as clevis checks it: valid under every verify key the
+    # payload carries (jose -a). An unsigned or forged adv is a FAIL.
+    verify = {"keys": [k for k in keys if "verify" in (k.get("key_ops") or [])]}
+    ver = subprocess.run(["jose", "jws", "ver", "-i", json.dumps(adv), "-k", "-", "-a"],
+                         input=json.dumps(verify), capture_output=True, text=True, timeout=30)
+    if ver.returncode != 0:
+        raise ValueError("the adv signature does not verify under its own signing keys")
 except Exception as exc:  # the verdict, never a traceback
     print("FAIL adv: %s: %s" % (type(exc).__name__, str(exc)[:120]))
     sys.exit(1)
@@ -124,12 +140,29 @@ for dev in devices:
             continue
         sign_ok = bool(bound_sign & server_sign)
         kid_ok = kid in server_derive
-        verdict = "ok" if sign_ok and kid_ok else "FAIL"
+        slots = [s for s in (token.get("keyslots") or []) if str(s).isdigit()]
+        unlock_note = ""
+        unlock_ok = True
+        if unlock:
+            unlock_ok = bool(slots)
+            for slot in slots:
+                # clevis -> tang recovery -> cryptsetup, key in a pipe only.
+                rec = subprocess.Popen(["sudo", "-n", "clevis", "luks", "pass", "-d", dev, "-s", slot],
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                test = subprocess.run(["sudo", "-n", "cryptsetup", "open", "--test-passphrase",
+                                       "--key-slot", slot, "--key-file=-", dev],
+                                      stdin=rec.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+                rec.stdout.close()
+                rec_rc = rec.wait(timeout=120)
+                if rec_rc != 0 or test.returncode != 0:
+                    unlock_ok = False
+            unlock_note = "; unlock via tang %s" % ("ok" if unlock_ok else "FAILED")
+        verdict = "ok" if sign_ok and kid_ok and unlock_ok else "FAIL"
         if verdict == "FAIL":
             fail = True
-        print("%s %s token %s (keyslots %s): bound signing key %s the server's set; bound exchange key %s advertised"
+        print("%s %s token %s (keyslots %s): bound signing key %s the server's set; bound exchange key %s advertised%s"
               % (verdict, dev, token_id, ",".join(token.get("keyslots") or []),
-                 "in" if sign_ok else "NOT in", "still" if kid_ok else "NOT"))
+                 "in" if sign_ok else "NOT in", "still" if kid_ok else "NOT", unlock_note))
         if show:
             for t in sorted(bound_sign):
                 print("SHOW %s token %s bound signing thumbprint %s" % (dev, token_id, t))

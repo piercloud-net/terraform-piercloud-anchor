@@ -17,7 +17,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TCC="$ROOT/tools/tang-client-check.sh"
 BM="$ROOT/tools/banner-match.sh"
 CI="$ROOT/.github/workflows/ci.yml"
-MIN_CHECKS=38
+MIN_CHECKS=47
 
 pass=0
 fail=0
@@ -55,10 +55,33 @@ exec "$@"
 EOF
 cat >"$WORK/bin/cryptsetup" <<'EOF'
 #!/usr/bin/env bash
+if [ "$1" = open ]; then
+  # --test-passphrase: accept exactly the key the stub clevis recovers.
+  [ "$(cat)" = "stub-recovered-key" ]
+  exit $?
+fi
 dev="${*: -1}"
 f="$TCC_FIXTURES/$(printf '%s' "$dev" | tr '/' '_').json"
 [ -f "$f" ] || { echo "not a LUKS device" >&2; exit 1; }
 cat "$f"
+EOF
+cat >"$WORK/bin/clevis" <<'EOF'
+#!/usr/bin/env bash
+# luks pass: the tang recovery; $TCC_FIXTURES/unlock = ok | fail | wrong
+[ "$1 $2" = "luks pass" ] || exit 2
+case "$(cat "$TCC_FIXTURES/unlock" 2>/dev/null || echo ok)" in
+  ok) printf 'stub-recovered-key' ;;
+  wrong) printf 'not-the-key' ;;
+  *) exit 1 ;;
+esac
+EOF
+cat >"$WORK/bin/jose" <<'EOF'
+#!/usr/bin/env bash
+# jws ver -i <adv> -k - -a: a forged adv carries the signature "BAD".
+[ "$1 $2" = "jws ver" ] || exit 2
+cat >/dev/null
+case "$4" in *'"BAD"'*) exit 1 ;; esac
+exit 0
 EOF
 chmod +x "$WORK/bin/"*
 export TCC_FIXTURES="$WORK/tang"
@@ -77,10 +100,11 @@ def thp(k):
     return b64(hashlib.sha256(canon.encode()).digest())
 sign, derive = key("sign-1", "verify"), key("derive-1", "deriveKey")
 sign2, derive2 = key("sign-2", "verify"), key("derive-2", "deriveKey")
-def adv(keys):
-    return {"payload": b64(json.dumps({"keys": keys}).encode()), "protected": b64(b'{"alg":"ES512"}'), "signature": "AA"}
+def adv(keys, sig="AA"):
+    return {"payload": b64(json.dumps({"keys": keys}).encode()), "protected": b64(b'{"alg":"ES512"}'), "signature": sig}
 for name, keys in {"adv-good": [sign, derive], "adv-rotated-sign": [sign2, derive], "adv-dropped-derive": [sign, derive2]}.items():
     open(os.path.join(out, name), "w").write(json.dumps(adv(keys)))
+open(os.path.join(out, "adv-forged"), "w").write(json.dumps(adv([sign, derive], "BAD")))
 def meta(url, kid, keys):
     hdr = {"alg": "ECDH-ES", "enc": "A256GCM", "kid": kid, "clevis": {"pin": "tang", "tang": {"url": url, "adv": {"keys": keys}}}}
     return {"tokens": {"0": {"type": "clevis", "keyslots": ["1"], "jwe": {"protected": b64(json.dumps(hdr).encode()), "ciphertext": "AA", "iv": "AA", "tag": "AA"}}}}
@@ -128,6 +152,8 @@ rc="$(tcc --device /dev/bound1 --device /dev/bound2)"
 is "tang check: a bound client passes" "0" "$rc"
 has "tang check: PASS is printed" "$(cat "$WORK/tcc.out")" "PASS"
 has "tang check: every device is checked" "$(grep -c '^ok /dev/bound' "$WORK/tcc.out")" "2"
+has "tang check: the unlock through tang is tested" "$(cat "$WORK/tcc.out")" "unlock via tang ok"
+lacks "tang check: the recovered key is never printed" "$(cat "$WORK/tcc.out")" "stub-recovered-key"
 lacks "tang check: no thumbprint without --show" "$(cat "$WORK/tcc.out")" "$(cat "$WORK/tang/thp-sign")"
 digest="$(sed -n 's/^ADV ok: .* signing-set \(sha256:[0-9a-f]\{16\}\)$/\1/p' "$WORK/tcc.out")"
 [[ "$digest" =~ ^sha256:[0-9a-f]{16}$ ]] && ok "tang check: the signing-set digest is printed" || bad "tang check: the signing-set digest is printed (got '$digest')"
@@ -145,7 +171,22 @@ printf 'adv-dropped-derive\n' >"$WORK/tang/mode"
 rc="$(tcc --device /dev/bound1)"
 is "tang check: a dropped exchange key fails" "1" "$rc"
 has "tang check: the dropped exchange key is named" "$(cat "$WORK/tcc.out")" "bound exchange key NOT advertised"
+printf 'adv-forged\n' >"$WORK/tang/mode"
+rc="$(tcc --device /dev/bound1)"
+is "tang check: an adv whose signature does not verify fails" "1" "$rc"
+has "tang check: the forged adv is named" "$(cat "$WORK/tcc.out")" "adv signature does not verify"
 printf 'adv-good\n' >"$WORK/tang/mode"
+printf 'fail\n' >"$WORK/tang/unlock"
+rc="$(tcc --device /dev/bound1)"
+is "tang check: a tang that cannot recover the key fails" "1" "$rc"
+has "tang check: the failed unlock is named" "$(cat "$WORK/tcc.out")" "unlock via tang FAILED"
+printf 'wrong\n' >"$WORK/tang/unlock"
+rc="$(tcc --device /dev/bound1)"
+is "tang check: a recovered key the keyslot refuses fails" "1" "$rc"
+rc="$(tcc --device /dev/bound1 --no-unlock)"
+is "tang check: --no-unlock skips the unlock test" "0" "$rc"
+lacks "tang check: --no-unlock prints no unlock verdict" "$(cat "$WORK/tcc.out")" "unlock via tang"
+printf 'ok\n' >"$WORK/tang/unlock"
 rc="$(tcc --device /dev/other)"
 is "tang check: a device bound elsewhere fails" "1" "$rc"
 has "tang check: the unbound device is named" "$(cat "$WORK/tcc.out")" "no clevis tang token bound to"

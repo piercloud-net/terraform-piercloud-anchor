@@ -284,12 +284,16 @@ jobs:
           set -euo pipefail
           # No step-level if: in the banner job (the operator-plane pin) - the
           # scope test is here, where a skipped step cannot hide it.
-          if [ -z "${TENANT_INPUT:-}" ] || [ "${MODE:-}" = check ]; then
-            echo "Dev-tip preflight not applicable (manual/template run, or mode=check)."
+          # Every mutating mode is in scope, managed or not (#299 review F4):
+          # update-ip and destroy do not require a tenant, so a tenant test
+          # here would let them run at any commit.
+          if [ "${MODE:-}" = check ]; then
+            echo "Dev-tip preflight not applicable (mode=check mutates nothing)."
             exit 0
           fi
+          : "${TENANT_INPUT:=}"
           # #299 (owner ruling 2026-12-15): an anchor converges from a tip only,
-          # the same rule as pc-host's converge --expected-sha. The tag a managed
+          # the same rule as pc-host's converge --expected-sha. The ref a mutating
           # run is dispatched at must point at the origin/dev tip or the
           # origin/main tip as of now, so a stale tag, a branch commit or a
           # superseded release cannot reach the box. Refusing here, in the

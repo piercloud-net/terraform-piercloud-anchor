@@ -268,7 +268,7 @@ fail=0
 # CI ships shellcheck and runs the tooth), so the effective floor subtracts
 # the recorded skip (functional round-2 LOW: a 473-pass no-shellcheck run
 # hard-failed the 474 floor).
-MIN_CHECKS=1212
+MIN_CHECKS=1214
 SHELLCHECK_SKIPPED=0
 ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
@@ -8731,6 +8731,8 @@ lacks "pause: the row has no alert (the pause pages nobody)" "$(cat "${PAUSE_DIR
 grep -qE '^[0-9a-f]{64}$' "${PAUSE_DIR}/etc/recording-witness-paused.token" && ok "pause: the push token is 64 hex" || bad "pause: the push token is 64 hex"
 is "pause: the push token is 0600" "600" "$(stat -c %a "${PAUSE_DIR}/etc/recording-witness-paused.token" 2>/dev/null)"
 has "pause: the timer is disabled and stopped" "$(cat "${PAUSE_DIR}/log")" "systemctl disable --now pc-recording-witness.timer"
+is "pause: the timer is stopped twice (before the render, after the install)" "2" "$(grep -c 'systemctl disable --now pc-recording-witness.timer' "${PAUSE_DIR}/log")"
+has "pause: the early stop is in the row step (before the Gatus render and the puller)" "$(sed -n '/^recording_witness_paused_item_add() {/,/^}/p' "$PROVISION")" "recording_witness_paused_timer_off"
 lacks "pause: no acceptance run starts the service" "$(cat "${PAUSE_DIR}/log")" "systemctl start"
 has "pause: the red result goes to the paused row" "$(cat "${PAUSE_DIR}/log")" "/api/v1/endpoints/anchor_recording-witness-paused/external?success=false&error=paused%20by%20RECORDING_WITNESS_PAUSED%3D1"
 has "pause: the push authenticates on stdin, not argv" "$(cat "${PAUSE_DIR}/log")" 'header = "Authorization: Bearer <64hex>"'

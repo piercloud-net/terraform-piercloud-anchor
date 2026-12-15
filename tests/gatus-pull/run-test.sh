@@ -62,7 +62,7 @@ command -v python3 >/dev/null 2>&1 || { printf 'FAIL python3 is required\n'; exi
 
 pass=0
 fail=0
-MIN_CHECKS=285
+MIN_CHECKS=294
 ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
 is()  { # $1 label, $2 expected, $3 actual
@@ -313,7 +313,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "yes" if self.headers.get("Authorization") else "no",
             )).encode("utf-8"))
             handle.write(body + b"\n---\n")
-        self._send(200, b"")
+        # ntfy.code: the answer ntfy gives (default 200); a refused push is
+        # still logged above as an attempt.
+        try:
+            code = int(open(os.path.join(work, "ntfy.code"), "r", encoding="utf-8").read().strip())
+        except (OSError, ValueError):
+            code = 200
+        self._send(code, b"")
 
 
 server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
@@ -796,6 +802,38 @@ rc="$(pull_rc)"
 is "huge statuses: the candidate accepted later exits 0" "0" "$rc"
 has "huge statuses: the acceptance resolves the incident" "$(notices)" "candidate accepted again"
 is "huge statuses: the resolved incident clears rejected_hash" "" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("rejected_hash",""))' "$STATE")"
+printf 'ok\n' >"${WORK}/status.mode"
+# #299 review F1: a refused page (429) is not delivered, so it is retried.
+new_case refused
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid-two >"$CASE/tenant.json"
+set_topic
+seed_once
+pull_rc >/dev/null
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+printf 'huge\n' >"${WORK}/status.mode"
+printf '429\n' >"${WORK}/ntfy.code"
+pull_rc >/dev/null
+is "refused page: the 429 attempt is made" "1" "$(notices | grep -c 'candidate rejected')"
+is "refused page: a refused page records no delivery" "" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("rejected_hash",""))' "$STATE")"
+has "refused page: the refusal is logged" "$(cat "$CASE/stderr.log")" "ntfy push refused: HTTP 429"
+rm -f "${WORK}/ntfy.code"
+pull_rc >/dev/null
+is "refused page: the next run retries and delivers" "2" "$(notices | grep -c 'candidate rejected')"
+pull_rc >/dev/null
+is "refused page: a delivered page is not repeated" "2" "$(notices | grep -c 'candidate rejected')"
+# #299 review F2: the candidate withdrawn (manifests back to the accepted
+# render) ends the incident on the identical-bytes path; the same candidate
+# offered again later is a new incident and pages again.
+printf 'ok\n' >"${WORK}/status.mode"
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid-two >"$CASE/tenant.json"
+rc="$(pull_rc)"
+is "withdrawn: the accepted render exits 0" "0" "$rc"
+has "withdrawn: the identical-bytes path resolves the incident" "$(notices)" "rejection resolved"
+is "withdrawn: rejected_hash is cleared" "" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("rejected_hash",""))' "$STATE")"
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+printf 'huge\n' >"${WORK}/status.mode"
+pull_rc >/dev/null
+is "withdrawn: the same candidate offered again pages again" "3" "$(notices | grep -c 'candidate rejected')"
 printf 'ok\n' >"${WORK}/status.mode"
 
 # ---- (g2) crash window: an unaccepted in-place candidate is re-gated -------

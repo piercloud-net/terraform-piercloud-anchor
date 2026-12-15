@@ -2350,7 +2350,20 @@ recording_witness_paused_item_add() { # paused + witness configured: a push toke
   printf '%s\n' "$token" >"$tmp"
   chmod 600 "$tmp"
   mv "$tmp" "$RECORDING_WITNESS_PAUSED_TOKEN_FILE"
+  # The pause holds from HERE, before the Gatus render and the puller (#299
+  # review F3): a run that dies later must not leave a "paused" row beside a
+  # timer that still runs. The witness section re-checks and pushes the row.
+  recording_witness_paused_timer_off
   gatus_ext_items+=("$(printf '%s\n' "  - name: ${RECORDING_WITNESS_PAUSED_ROW}" "    group: anchor" "    token: \"${token}\"")")
+}
+
+recording_witness_paused_timer_off() { # disable + stop the witness timer, verified (no unit yet = nothing to stop)
+  systemctl disable --now pc-recording-witness.timer >/dev/null 2>&1 || true
+  [ "$(systemctl is-enabled pc-recording-witness.timer 2>/dev/null || true)" != enabled ] \
+    || die "recording witness pause: pc-recording-witness.timer is still enabled - refusing to report a pause that would not survive a reboot"
+  [ "$(systemctl is-active pc-recording-witness.timer 2>/dev/null || true)" != active ] \
+    || die "recording witness pause: pc-recording-witness.timer is still active - refusing to report a pause that is not one"
+  log "recording witness PAUSED by RECORDING_WITNESS_PAUSED=1 (#299): timer disabled and stopped"
 }
 
 recording_witness_paused_report() { # one red result on the paused row (the row says why; no alert is attached)
@@ -3792,9 +3805,16 @@ def notify(cfg, title, message):
             conn.request("POST", path, body=clip(message, 800).encode("utf-8"), headers=headers)
             response = conn.getresponse()
             response.read()
+            status = response.status
+            retry_after = response.getheader("Retry-After") or ""
         finally:
             conn.close()
-        return True
+        # Sent means a 2xx (#299 review): a refused push (429 budget, 5xx) is
+        # not delivered, so a caller that records delivery retries next run.
+        if 200 <= status < 300:
+            return True
+        log("ntfy push refused: HTTP %d%s" % (status, (" (Retry-After %s)" % clip(retry_after, 20)) if retry_after else ""))
+        return False
     except (OSError, http.client.HTTPException) as exc:
         log("ntfy push failed: %s" % clip(exc, 200))
         return False
@@ -4003,6 +4023,13 @@ def run_pull(cfg):
     last_good = cfg.fragment + ".last-good"
     if current == candidate and state.get("rendered_hash") == candidate_hash:
         log("fragment unchanged (identical bytes) - no write")
+        # A rejected candidate is no longer offered and the live fragment is
+        # the accepted one: that incident is over (#299 review). Clearing it
+        # here means the same candidate offered again later pages again.
+        if state.get("rejected_hash"):
+            if notify(cfg, "gatus puller: rejection resolved",
+                      "the live fragment is the accepted one; the rejected candidate is no longer pending"):
+                state.pop("rejected_hash", None)
         commit_channel_state(state, outcome)
         state["rendered_hash"] = candidate_hash
         state["updated_at"] = utc_stamp()
@@ -4047,9 +4074,11 @@ def run_pull(cfg):
         state["updated_at"] = utc_stamp()
         save_state(cfg.state, state)
         return 1
-    if state.pop("rejected_hash", None):
-        notify(cfg, "gatus puller: candidate accepted again",
-               "the local statuses API accepts the rendered fragment again (%d row(s))" % len(expected))
+    if state.get("rejected_hash"):
+        # The resolution is a page too: retried next run until it is delivered.
+        if notify(cfg, "gatus puller: candidate accepted again",
+                  "the local statuses API accepts the rendered fragment again (%d row(s))" % len(expected)):
+            state.pop("rejected_hash", None)
     old_names = set(state.get("last_tenant_names") or [])
     # D13: the tenant-side row set = public entries only (shared/private entries
     # render no row) plus the derived `shared (gate)` row when present — the
@@ -9841,13 +9870,10 @@ print("0 s off" if seconds == 0 else ("%d s behind" % seconds if value < 0 else 
 }
 
 recording_witness_pause() { # RECORDING_WITNESS_PAUSED=1: timer disabled + stopped, no acceptance run, the row says so (#299)
-  systemctl disable --now pc-recording-witness.timer >/dev/null 2>&1 || true
-  # A timer-started run already in flight finishes (bounded); none starts after it.
+  # Again after the install (it enables the timer), then let a run already
+  # in flight finish (bounded); none starts after it.
+  recording_witness_paused_timer_off
   recording_witness_wait_idle
-  [ "$(systemctl is-enabled pc-recording-witness.timer 2>/dev/null || true)" != enabled ] \
-    || die "recording witness pause: pc-recording-witness.timer is still enabled - refusing to report a pause that would not survive a reboot"
-  [ "$(systemctl is-active pc-recording-witness.timer 2>/dev/null || true)" != active ] \
-    || die "recording witness pause: pc-recording-witness.timer is still active - refusing to report a pause that is not one"
   log "recording witness PAUSED by RECORDING_WITNESS_PAUSED=1 (#299): installed, timer disabled and stopped, no acceptance run, no pages. Delete the variable and re-apply to resume."
   if recording_witness_paused_report; then
     log "recording witness pause: the status row '${RECORDING_WITNESS_PAUSED_ROW}' shows the pause"
