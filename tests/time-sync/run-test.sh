@@ -171,7 +171,7 @@ time_sync_tls_sample() {
   case "${TS_LEG_CASE}:$1" in
     agree:*)            printf 'ok %s\n' "$(date -u +%s)" ;;
     two:*google*)       printf 'ok %s\n' "$(date -u +%s)" ;;
-    two:*cloudflare*)   printf 'ok %s\n' "$(( $(date -u +%s) + 1 ))" ;;
+    two:*debian*)   printf 'ok %s\n' "$(( $(date -u +%s) + 1 ))" ;;
     two:*apple*)        printf 'ok %s\n' "$(( $(date -u +%s) + 9 ))" ;;
     one:*google*)       printf 'ok %s\n' "$(date -u +%s)" ;;
     *)                  printf 'fail no TLS answer within 3s (curl exit 28: timeout)\n' ;;
@@ -199,7 +199,7 @@ rc=0; time_sync_tls_agree >"${WORK}/leg.out" 2>&1 || rc=$?; out="$(cat "${WORK}/
 is "ONE agreeing source never carries the verdict" "1" "${rc}"
 is "the refusal path knows how many agreed" "1" "${TS_TLS_AGREED}"
 has "the summary names an agreeing source and its offset" "www.google.com 0s" "${TS_TLS_SUMMARY}"
-has "the summary names the unanswered sources too" "www.cloudflare.com n/a" "${TS_TLS_SUMMARY}"
+has "the summary names the unanswered sources too" "www.debian.org n/a" "${TS_TLS_SUMMARY}"
 
 TS_LEG_CASE=dark
 time_sync_budget_reset

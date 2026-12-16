@@ -9959,10 +9959,14 @@ TIME_SYNC_TLS_TOLERANCE_SECONDS=2
 # the leg passes only when at least TWO of them agree. Three distinct
 # organisations and three parallel anycast fleets, each reached over TCP/443
 # with a HEAD (no payload, health-check-grade traffic).
-#   google.com/generate_204      Google
-#   cloudflare.com/cdn-cgi/trace Cloudflare
-#   apple.com/library/test/...   Apple
-TIME_SYNC_TLS_SOURCES="https://www.google.com/generate_204 https://www.cloudflare.com/cdn-cgi/trace https://www.apple.com/library/test/success.html"
+#   google.com/generate_204       Google
+#   apple.com/library/test/...    Apple
+#   debian.org (its front page)  Debian / SPI
+# All three answer HEAD with a 2xx/3xx and a Date the responding server itself
+# stamps (measured 2026-12-16: 0-1 s of local clock on each). No CDN-fronted
+# cache-hit page is used: a cached object carries the ORIGIN's old Date, which
+# would read as a wild disagreement (measured on one candidate: 22 h behind).
+TIME_SYNC_TLS_SOURCES="https://www.google.com/generate_204 https://www.apple.com/library/test/success.html https://www.debian.org/"
 # The store the chains must validate against. This is not a fallback to
 # curl's -k: a source whose chain does not verify against the public roots is
 # a source that did not answer.
