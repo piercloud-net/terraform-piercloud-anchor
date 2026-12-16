@@ -10143,8 +10143,12 @@ time_sync_tls_sample() { # $1 = https URL, $2 = max seconds
   [ -r "$TIME_SYNC_CA_BUNDLE" ] || { printf 'fail no CA bundle at %s\n' "$TIME_SYNC_CA_BUNDLE"; return 0; }
   # stderr rides in on purpose: on failure curl's message IS the reason, and
   # on success there is none to confuse the header parse.
+  # --ipv4 for the same reason the chrony sources are pinned (#302): this box's
+  # IPv6 egress delivers nothing while the AAAA records sort first. curl would
+  # eventually fall back, but a source that never answers is a source that
+  # cannot be counted, and the leg has a budget.
   raw="$(curl --silent --show-error --head --max-time "$max" \
-    --proto '=https' --tlsv1.2 --cacert "$TIME_SYNC_CA_BUNDLE" \
+    --proto '=https' --tlsv1.2 --ipv4 --cacert "$TIME_SYNC_CA_BUNDLE" \
     --user-agent 'pc-anchor-clock/1 (provision; docs/recording-witness.md)' \
     --write-out '\n%{http_code}' "$url" 2>&1)" || rc=$?
   if [ "$rc" -ne 0 ]; then

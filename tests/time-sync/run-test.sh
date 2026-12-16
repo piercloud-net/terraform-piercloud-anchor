@@ -133,6 +133,7 @@ TS_CURL_MODE=fresh
 curl_argv="$(cat "${CURL_ARGS}")"
 has "the sample is fetched over HTTPS only" "--proto =https" "${curl_argv}"
 has "the TLS floor is 1.2" "--tlsv1.2" "${curl_argv}"
+has "the family is pinned to IPv4 (the box's v6 egress delivers nothing)" "--ipv4" "${curl_argv}"
 has "the chain is validated against the system trust store" "--cacert ${TIME_SYNC_CA_BUNDLE}" "${curl_argv}"
 has "the sample is a HEAD (no payload is read)" "--head" "${curl_argv}"
 hasnt "there is no insecure fallback" "--insecure" "${curl_argv}"
