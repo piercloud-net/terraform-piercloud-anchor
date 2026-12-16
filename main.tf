@@ -138,11 +138,23 @@ resource "netcup_scp_user_firewall_policy" "tang" {
         sources           = [cidr]
       }
     ],
+    # Egress: TCP and UDP both, and UDP is load-bearing. The clock is an
+    # authenticated NTS client - NTS-KE runs on TCP/4460 but every NTP sample
+    # is UDP/123 - so a TCP-only egress policy lets the handshake succeed and
+    # leaves Reach 0 on every source forever (live 2026-12-16, run 49860705684:
+    # four IPv4 NTS sources, handshake attempted, zero replies, the clock gate
+    # refusing as designed). DNS is UDP too. "Egress open" was the stated
+    # intent; this is the rule set that means it.
     [
       {
         action    = "ACCEPT"
         direction = "EGRESS"
         protocol  = "TCP"
+      },
+      {
+        action    = "ACCEPT"
+        direction = "EGRESS"
+        protocol  = "UDP"
       },
     ],
   )
