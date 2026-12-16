@@ -10005,6 +10005,41 @@ time_sync_install() { # install + enable chrony and render the config
     || die "clock: cannot start chrony - the anchor clock cannot be disciplined (#281)"
 }
 
+# time_sync_diagnose - one bounded, non-secret line set naming WHY the clock
+# gate refused: what chrony selected, which names resolved, and whether the
+# NTS legs answer. Added 2026-12-16 after a live refusal that printed only the
+# offset (run 49847193608): the gate names its cause rather than making the
+# operator guess between DNS, egress and certificate time. Nothing here writes,
+# restarts or changes a source; a missing tool is a note, never a failure.
+time_sync_diagnose() {
+  local s="" h=""
+  log "clock: diagnose - chrony $( { chronyd --version 2>/dev/null || true; } | head -n 1)"
+  s="$(chronyc -n tracking 2>/dev/null | sed -n 's/^Leap status[[:space:]]*:[[:space:]]*/leap status: /p' | head -n 1)"
+  log "clock: diagnose - ${s:-tracking unavailable}"
+  s="$(chronyc -n sources 2>/dev/null | sed -n '3,$p' | tr -s ' ' | cut -c1-120 | head -n 6)"
+  if [ -n "$s" ]; then
+    while IFS= read -r line; do log "clock: diagnose - source ${line}"; done <<< "$s"
+  else
+    log "clock: diagnose - chronyc sources printed no source rows"
+  fi
+  # DNS: the sources are names, so an unresolved name is a clock failure with a
+  # resolver cause. One line per name per family.
+  for h in nts.time.nl nts.netnod.se ptbtime1.ptb.de; do
+    if getent ahostsv4 "$h" >/dev/null 2>&1; then log "clock: diagnose - resolves4 ${h} yes"; else log "clock: diagnose - resolves4 ${h} NO"; fi
+    if getent ahostsv6 "$h" >/dev/null 2>&1; then log "clock: diagnose - resolves6 ${h} yes"; else log "clock: diagnose - resolves6 ${h} no"; fi
+  done
+  # The NTS-KE leg, proven by a TCP connect (bash's /dev/tcp, no package). The
+  # UDP/123 leg cannot be proven by connect, so the TCP answer is the
+  # discriminator between egress refused and server unreachable.
+  for h in nts.time.nl nts.netnod.se ptbtime1.ptb.de; do
+    if timeout 6 bash -c "cat < /dev/null > /dev/tcp/${h}/4460" 2>/dev/null; then
+      log "clock: diagnose - tcp4460 ${h} OPEN"
+    else
+      log "clock: diagnose - tcp4460 ${h} CLOSED-or-timeout"
+    fi
+  done
+}
+
 time_sync_converge() { # wait (bounded) for a disciplined clock, then refuse
   local waited=0 measured=""
   time_sync_install
@@ -10020,6 +10055,7 @@ time_sync_converge() { # wait (bounded) for a disciplined clock, then refuse
     waited=$((waited + 1))
   done
   measured="$(time_sync_offset)"
+  time_sync_diagnose
   die "clock: chrony did not synchronize within ${TIME_SYNC_WAIT_SECONDS}s (last measured offset: ${measured:-none}) - refusing to provision with an undisciplined clock (the witness's skew bound, freshness clocks and ack windows all read it; check egress UDP/123 and TCP/4460 for NTS-KE)"
 }
 # --- END CLOCK DISCIPLINE ---
