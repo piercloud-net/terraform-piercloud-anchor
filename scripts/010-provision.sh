@@ -10067,7 +10067,28 @@ time_sync_diagnose() {
     if getent ahostsv4 "$h" >/dev/null 2>&1; then log "clock: diagnose - resolves4 ${h} yes"; else log "clock: diagnose - resolves4 ${h} NO"; fi
     if getent ahostsv6 "$h" >/dev/null 2>&1; then log "clock: diagnose - resolves6 ${h} yes"; else log "clock: diagnose - resolves6 ${h} no"; fi
   done
-  # The NTS-KE leg, proven by a TCP connect (bash's /dev/tcp, no package). The
+  # The NTP leg itself: one raw 48-byte client packet per operator over UDP/123,
+  # and whether ANY reply comes back. Reach 0 in `sources` says no reply ever
+  # arrived; this says it at the packet level, which is what separates "the
+  # firewall policy is not attached" from "UDP/123 is filtered upstream"
+  # (main, 2026-12-16: prove it with one raw probe to two operators).
+  for h in nts.time.nl ptbtime1.ptb.de; do
+    ip4="$(getent ahostsv4 "$h" 2>/dev/null | awk 'NR==1{print $1}')"
+    if [ -z "$ip4" ]; then log "clock: diagnose - udp123 ${h} no A record"; continue; fi
+    got=0
+    if exec 3<>/dev/udp/${ip4}/123 2>/dev/null; then
+      printf '\\033' >&3
+      head -c 47 /dev/zero >&3
+      got="$(timeout 4 dd bs=48 count=1 <&3 2>/dev/null | wc -c)"
+      exec 3<&- 2>/dev/null || true
+      exec 3>&- 2>/dev/null || true
+    fi
+    if [ "${got:-0}" -ge 48 ]; then
+      log "clock: diagnose - udp123 ${h} (${ip4}) REPLY ${got:-0} bytes"
+    else
+      log "clock: diagnose - udp123 ${h} (${ip4}) NO-REPLY after 4s"
+    fi
+  done  # The NTS-KE leg, proven by a TCP connect (bash's /dev/tcp, no package). The
   # UDP/123 leg cannot be proven by connect, so the TCP answer is the
   # discriminator between egress refused and server unreachable.
   for h in nts.time.nl nts.netnod.se ptbtime1.ptb.de; do
