@@ -31,7 +31,12 @@ The hard invariants of this module (review blockers — a PR breaking any of the
 > operators (NLnet Labs `nts.time.nl`, Netnod `nts.netnod.se`, PTB
 > `ptbtime1.ptb.de`), plus the resolver lookups those names need; **no plaintext
 > NTP server or pool is configured**, so no unauthenticated clock source exists
-> to fall back on. Admin
+> to fall back on. When NTS has not synchronized, it also reads a
+> **TLS-verified `Date` header** over TCP/443 from three unrelated HTTPS
+> operators (Google, Cloudflare, Apple) — a *verification* leg that decides
+> whether the CLOCK is wrong or only the NTS path, never a clock source: no
+> plaintext NTP, no `settimeofday`, and the gate still refuses unless two of
+> the three agree within 2 s. Admin
 > of the anchor itself is **dispatch-only** (per-run approved runs; re-entry
 > per-event via SCP password-reset + re-dispatch; netcup console/rescue as
 > last resort). No standing SSH keys exist anywhere. *You administer the anchor;
