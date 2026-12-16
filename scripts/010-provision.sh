@@ -10022,6 +10022,16 @@ time_sync_diagnose() {
   else
     log "clock: diagnose - chronyc sources printed no source rows"
   fi
+  # The NTS handshake and its certificate state, one row per source
+  # (online/offline/untrusted/expired) - the only place chrony says the KE leg
+  # or the chain failed rather than the packets being lost. `sources` above is
+  # the UDP/123 evidence (its Reach column stays 0 while no NTP reply arrives).
+  s="$(chronyc -n authdata 2>/dev/null | sed -n '3,$p' | tr -s ' ' | cut -c1-120 | head -n 6)"
+  if [ -n "$s" ]; then
+    while IFS= read -r line; do log "clock: diagnose - authdata ${line}"; done <<< "$s"
+  else
+    log "clock: diagnose - chronyc authdata printed no rows"
+  fi
   # DNS: the sources are names, so an unresolved name is a clock failure with a
   # resolver cause. One line per name per family.
   for h in nts.time.nl nts.netnod.se ptbtime1.ptb.de; do
