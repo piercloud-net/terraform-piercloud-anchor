@@ -9920,6 +9920,72 @@ TIME_SYNC_WAIT_SECONDS=300
 TIME_SYNC_NOCERTTIMECHECK_MIN_MAJOR=4
 CHRONY_CONF="/etc/chrony/chrony.conf"
 
+# --- the TLS-dated leg (2026-12-16, #301) -----------------------------------
+# NTS is the clock's DISCIPLINE: chrony steps and slews from authenticated
+# samples. It is not the only way to answer "is this clock right?". Measured
+# on this box across 2026-12-16 (runs 49853946217, 49860705684, 49863376079,
+# 49866164784): every NTS source sat at Reach 0 while the NTS-KE handshake
+# itself completed, i.e. the netcup network delivers no UDP/123 reply at all.
+# A refused provision is the right answer for a WRONG clock and the wrong
+# answer for an unreachable one, so the gate asks a second, independent
+# question: do several unrelated HTTPS origins - each with a certificate this
+# box validates against the system trust store - date "now" within the
+# tolerance of the local clock?
+#
+# This is pc-install's clock bootstrap shape (pc-tenant,
+# agent/cmd/pc-install/clock.go) applied as a VERDICT instead of a
+# correction: TLS with an explicit CA bundle and a TLS 1.2 floor, a Date
+# header, a both-sided trusted window (a source before 2026-01-01 or at
+# 2100-01-01 is an artefact, not a clock), and a tolerance that leaves an
+# agreeing clock alone. What it does NOT do is call settimeofday: a box whose
+# clock is wrong still refuses, and the refusal names every source and its
+# offset. (pc-install corrects, because an install environment has nothing to
+# preserve; the anchor is a live box whose units have already cached validity
+# decisions, and stepping its clock mid-apply is not a repair a provision step
+# should improvise.)
+#
+# Why 2 s. The Date header has one-second resolution and a sample arrives
+# about half a round trip after the origin stamped it (0.01-0.15 s from here),
+# so one source measures the local clock to about +/-1.2 s; 2 s covers that
+# measurement noise and still names real error. Nothing on the anchor needs
+# better: tang is not time-validated (a clevis challenge is ECDH, not a nonce
+# with an expiry), S3 SigV4 tolerates 15 min of skew, and every witness clock
+# is minutes to days (heartbeat 900 s, session grace 600 s, completer lag
+# 900 s, ack renotify 1800 s, quiet 86400 s). The witness keeps its own,
+# tighter check against B2 (clock-unverified above 10 s).
+TIME_SYNC_TLS_TOLERANCE_SECONDS=2
+# Three operators, none of them the anchor's own hosting provider, so one
+# fleet's wrong clock - or one CA's bad issuance - cannot carry the verdict:
+# the leg passes only when at least TWO of them agree. Three distinct
+# organisations and three parallel anycast fleets, each reached over TCP/443
+# with a HEAD (no payload, health-check-grade traffic).
+#   google.com/generate_204      Google
+#   cloudflare.com/cdn-cgi/trace Cloudflare
+#   apple.com/library/test/...   Apple
+TIME_SYNC_TLS_SOURCES="https://www.google.com/generate_204 https://www.cloudflare.com/cdn-cgi/trace https://www.apple.com/library/test/success.html"
+# The store the chains must validate against. This is not a fallback to
+# curl's -k: a source whose chain does not verify against the public roots is
+# a source that did not answer.
+TIME_SYNC_CA_BUNDLE="/etc/ssl/certs/ca-certificates.crt"
+# Per-source ceiling; every source also takes its cap from the refusal budget
+# below, so the leg cannot outlast the run either way.
+TIME_SYNC_TLS_MAX_SECONDS=6
+# The trusted window, both sides, as epoch seconds (2026-01-01T00:00:00Z and
+# 2100-01-01T00:00:00Z). Same two constants as pc-install's clockFloor and
+# clockCeiling: the two ends of the platform must agree on where the window
+# is, and neither says a 1970 or a 2122 header is a clock.
+TIME_SYNC_FLOOR_EPOCH=1767225600
+TIME_SYNC_CEILING_EPOCH=4102444800
+# The refusal path's own ceiling: the TLS-dated leg and the whole diagnose
+# share this one pool, and every probe inside it is capped by what is left
+# (time_sync_budget_cap). Live 2026-12-16, run 49866164784: the diagnose
+# began with ~5 s of the step left and the raw UDP probe outlived it, so the
+# refusal printed half a reason - and the probe's own timeout(1) returning
+# 124 under set -e + pipefail ended the script mid-line. A refusal must always
+# fit and always print: with this pool the whole clock section is bounded by
+# TIME_SYNC_WAIT_SECONDS + this value (300 s + 60 s as shipped).
+TIME_SYNC_REFUSAL_BUDGET_SECONDS=60
+
 time_sync_render_conf() { # print the chrony configuration to stdout
   cat <<'TIME_SYNC_CONF_EOF'
 # DISPATCH-MANAGED by terraform-piercloud-anchor (scripts/010-provision.sh, #281).
@@ -9982,7 +10048,11 @@ time_sync_synchronized() { # 0 when chrony reports a disciplined clock
 }
 
 time_sync_offset() { # the measured system offset as chrony prints it
-  chronyc -n tracking 2>/dev/null | sed -n 's/^System time[[:space:]]*:[[:space:]]*//p' | head -n 1
+  # || true: chronyc exits non-zero when the daemon is not answering, and under
+  # set -e + pipefail a bare command substitution would end the script on the
+  # very refusal path this line exists for (the truncation class of live run
+  # 49866164784, 2026-12-16).
+  chronyc -n tracking 2>/dev/null | sed -n 's/^System time[[:space:]]*:[[:space:]]*//p' | head -n 1 || true
 }
 
 time_sync_nocerttimecheck_supported() { # 0 when the installed chrony documents it
@@ -10034,18 +10104,217 @@ time_sync_install() { # install + enable chrony and render the config
   rm -f "${CHRONY_CONF}.prev"
 }
 
+# --- the refusal path's budget: one pool, every probe capped by what is left --
+# A refusal has to fit in whatever the A1 step has left and it has to PRINT:
+# a diagnose that dies of its own probe is a run that names nothing (live
+# 2026-12-16, run 49866164784: the whole step ended with exit 124 about 5 s
+# into the diagnose, before the UDP verdict and the refusal line). So the
+# probes do not each carry their own timeout and hope: they draw from one
+# pool, in order, and a probe that cannot be paid for is printed as skipped
+# instead of running. Nothing here reads the wall clock, so a chrony step
+# mid-run cannot extend it either.
+TS_LEFT=0
+TS_BUDGET_TOTAL=0
+time_sync_budget_reset() { # fill the pool (the whole leg + diagnose live inside it)
+  TS_LEFT="${1:-${TIME_SYNC_REFUSAL_BUDGET_SECONDS}}"
+  TS_BUDGET_TOTAL="${TS_LEFT}"
+}
+time_sync_budget_cap() { # $1 = desired seconds -> TS_CAP (0 and 1 when the pool is spent)
+  local want="${1:-1}"
+  TS_CAP=0
+  [ "${TS_LEFT:-0}" -ge 1 ] || return 1
+  if [ "$want" -gt "$TS_LEFT" ]; then want="$TS_LEFT"; fi
+  TS_LEFT=$(( TS_LEFT - want ))
+  TS_CAP="$want"
+  return 0
+}
+
+# time_sync_tls_sample - ONE HTTPS origin's Date header, TLS-verified, as a
+# single parseable line: "ok <epoch-seconds>" or "fail <reason>". Full
+# certificate validation against the public roots, TLS 1.2 or newer, no
+# plaintext (--proto =https) and no redirect followed (curl follows none
+# unless asked), a HEAD so no payload is read, and a bounded wait. A source
+# that does not validate is a source that did not answer - the reason carries
+# curl's own words ("SSL certificate problem: ..."), which is how a run shows
+# that the validation was real.
+time_sync_tls_sample() { # $1 = https URL, $2 = max seconds
+  local url="$1" max="${2:-$TIME_SYNC_TLS_MAX_SECONDS}" raw="" rc=0 code="" hdr="" epoch="" why=""
+  command -v curl >/dev/null 2>&1 || { printf 'fail curl is not installed\n'; return 0; }
+  [ -r "$TIME_SYNC_CA_BUNDLE" ] || { printf 'fail no CA bundle at %s\n' "$TIME_SYNC_CA_BUNDLE"; return 0; }
+  # stderr rides in on purpose: on failure curl's message IS the reason, and
+  # on success there is none to confuse the header parse.
+  raw="$(curl --silent --show-error --head --max-time "$max" \
+    --proto '=https' --tlsv1.2 --cacert "$TIME_SYNC_CA_BUNDLE" \
+    --user-agent 'pc-anchor-clock/1 (provision; docs/recording-witness.md)' \
+    --write-out '\n%{http_code}' "$url" 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    why="$(printf '%s' "$raw" | tr '\n' ' ' | cut -c1-140)"
+    printf 'fail no TLS answer within %ss (curl exit %s: %s)\n' "$max" "$rc" "${why:-no output}"
+    return 0
+  fi
+  # No ANSI-C ($'') quoting anywhere in this span: the witness harness refuses
+  # it as a command-name obfuscation surface (issue #143), and it is not needed.
+  # The status code is the LAST line (--write-out appends it) and the Date
+  # header is the one line that carries a Date: both are read from the same
+  # stream, so a stray stderr line cannot shift either.
+  code="$(printf '%s\n' "$raw" | tail -n 1)" || code=""
+  case "$code" in
+    [1-5][0-9][0-9]) ;;
+    *) printf 'fail no HTTP status (got "%s")\n' "$code"; return 0 ;;
+  esac
+  hdr="$(printf '%s\n' "$raw" | tr -d '\r' | sed -n 's/^[Dd][Aa][Tt][Ee]:[[:space:]]*//p' | head -n 1)" || hdr=""
+  [ -n "$hdr" ] || { printf 'fail HTTP %s without a Date header\n' "$code"; return 0; }
+  epoch="$(date -u -d "$hdr" +%s 2>/dev/null)" || epoch=""
+  case "$epoch" in
+    ''|'*'[!0-9]'*') printf 'fail unparsable Date header "%s"\n' "$hdr"; return 0 ;;
+  esac
+  # The both-sided window (pc-install's clockFloor/clockCeiling): a header
+  # outside it is an artefact of the source, not a clock this run may trust.
+  if [ "$epoch" -lt "$TIME_SYNC_FLOOR_EPOCH" ]; then
+    printf 'fail Date "%s" is before the trusted floor (2026-01-01)\n' "$hdr"
+    return 0
+  fi
+  if [ "$epoch" -ge "$TIME_SYNC_CEILING_EPOCH" ]; then
+    printf 'fail Date "%s" is at or after the trusted ceiling (2100-01-01)\n' "$hdr"
+    return 0
+  fi
+  printf 'ok %s\n' "$epoch"
+}
+
+# time_sync_tls_agree - the gate's second leg. One line per source (host, the
+# TLS-verified offset, agree or disagree), and 0 only when at least two
+# independent sources agree with the LOCAL clock within the tolerance. Sets
+# TS_TLS_AGREED / TS_TLS_TRIED / TS_TLS_SUMMARY for the caller's verdict line.
+# Every source takes its cap from the refusal pool, so a box whose TCP/443 is
+# blackholed still reaches its refusal.
+time_sync_tls_agree() { # no argument: draws on the pool reset by the caller
+  local url="" host="" line="" verdict="" detail="" epoch="" now="" skew="" abs="" cap="" agree=0 tried=0 summary=""
+  TS_TLS_AGREED=0
+  TS_TLS_TRIED=0
+  TS_TLS_SUMMARY=""
+  for url in $TIME_SYNC_TLS_SOURCES; do
+    host="${url#https://}"
+    host="${host%%/*}"
+    if time_sync_budget_cap "$TIME_SYNC_TLS_MAX_SECONDS"; then
+      cap="$TS_CAP"
+    else
+      log "clock: tls - ${host} SKIPPED (the ${TS_BUDGET_TOTAL}s refusal budget is spent)"
+      break
+    fi
+    now="$(date -u +%s)" || now=""
+    # Never a bare assignment: time_sync_tls_sample is written to always
+    # return 0, but a command substitution that fails under set -e + pipefail
+    # is exactly the truncation this function exists to prevent.
+    line="$(time_sync_tls_sample "$url" "$cap")" || line=""
+    verdict="${line%% *}"
+    detail="${line#* }"
+    tried=$(( tried + 1 ))
+    if [ "$verdict" != "ok" ]; then
+      log "clock: tls - ${host} NO ANSWER (${detail:-no detail})"
+      summary="${summary}${summary:+; }${host} n/a"
+      continue
+    fi
+    epoch="$detail"
+    skew=$(( epoch - now ))
+    abs="$skew"
+    if [ "$abs" -lt 0 ]; then abs=$(( -abs )); fi
+    if [ "$abs" -le "$TIME_SYNC_TLS_TOLERANCE_SECONDS" ]; then
+      agree=$(( agree + 1 ))
+      log "clock: tls - ${host} date ${epoch} offset ${skew}s -> AGREES (tolerance +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s)"
+    else
+      log "clock: tls - ${host} date ${epoch} offset ${skew}s -> DISAGREES (tolerance +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s)"
+    fi
+    summary="${summary}${summary:+; }${host} ${skew}s"
+  done
+  TS_TLS_AGREED="$agree"
+  TS_TLS_TRIED="$tried"
+  TS_TLS_SUMMARY="$summary"
+  [ "$agree" -ge 2 ]
+}
+
+# time_sync_resolve4 - the first A record of a name, empty when there is none.
+# Never fails under set -e: a name that does not resolve is a diagnosis, not an
+# error (and a failing command substitution here used to end the refusal).
+time_sync_resolve4() { # $1 = name -> the address, or nothing
+  getent ahostsv4 "$1" 2>/dev/null | awk 'NR==1{print $1}' || true
+}
+
+# time_sync_ntp_client_file - write the 48-byte NTP CLIENT packet: 0x23 (LI 0,
+# NTPv4, mode 3 = client) and 47 NUL bytes of zero timestamps. Two earlier
+# shapes were wrong and silent: the four literal characters of \033 are mode 4
+# (server), and writing it as two redirections put TWO datagrams (1 byte then
+# 47) on the wire, so a well-behaved server answered neither. Measured
+# 2026-12-16 against the three configured operators: this shape is answered,
+# the split one is not. The file is what makes the send ONE write (one
+# datagram): dd hands the socket 48 bytes in a single call.
+time_sync_ntp_client_file() { # $1 = path
+  local path="$1" bytes=""
+  printf '\043' >"$path" || return 1
+  head -c 47 /dev/zero >>"$path" || return 1
+  bytes="$(wc -c <"$path" | tr -d ' ')" || bytes=""
+  [ "$bytes" = "48" ]
+}
+
+# time_sync_udp_probe - one raw NTP CLIENT packet to <name>:123 and whatever
+# comes back, as one line: "reply <ip> <bytes>" | "none <ip>" | "no-a".
+# It always returns 0 and always prints one line: a timed-out dd (timeout(1)
+# exits 124) must never end the script, which is the exact truncation live run
+# 49866164784 hit (set -e + pipefail + a probe that outlived its budget).
+time_sync_udp_probe() { # $1 = name, $2 = cap seconds
+  local h="$1" cap="${2:-5}" ip4="" got=0 pkt=""
+  ip4="$(time_sync_resolve4 "$h")" || ip4=""
+  [ -n "$ip4" ] || { printf 'no-a\n'; return 0; }
+  pkt="$(mktemp 2>/dev/null)" || pkt=""
+  if [ -n "$pkt" ] && time_sync_ntp_client_file "$pkt"; then
+    if exec 3<>/dev/udp/${ip4}/123 2>/dev/null; then
+      dd bs=48 count=1 if="$pkt" >&3 2>/dev/null || true
+      got="$(timeout "$cap" dd bs=48 count=1 <&3 2>/dev/null | wc -c)" || got=0
+      exec 3<&- 2>/dev/null || true
+      exec 3>&- 2>/dev/null || true
+    fi
+  fi
+  [ -z "$pkt" ] || rm -f "$pkt"
+  case "${got:-0}" in
+    ''|'*'[!0-9]'*') got=0 ;;
+  esac
+  if [ "$got" -ge 48 ]; then
+    printf 'reply %s %s\n' "$ip4" "$got"
+  else
+    printf 'none %s\n' "$ip4"
+  fi
+  return 0
+}
+# time_sync_tcp_probe - the NTS-KE leg, proven by a TCP connect (bash's
+# /dev/tcp, no package). UDP/123 cannot be proven by connect, so this answer is
+# the discriminator between "egress refused" and "server unreachable".
+time_sync_tcp_probe() { # $1 = name, $2 = cap seconds -> 0 when it answered
+  timeout "${2:-6}" bash -c "cat < /dev/null > /dev/tcp/$1/4460" 2>/dev/null
+}
+
 # time_sync_diagnose - one bounded, non-secret line set naming WHY the clock
-# gate refused: what chrony selected, which names resolved, and whether the
-# NTS legs answer. Added 2026-12-16 after a live refusal that printed only the
-# offset (run 49847193608): the gate names its cause rather than making the
-# operator guess between DNS, egress and certificate time. Nothing here writes,
-# restarts or changes a source; a missing tool is a note, never a failure.
+# gate refused: what chrony selected, which names resolved, whether the NTS
+# legs answer, and what the TLS-dated leg measured. Added 2026-12-16 after a
+# live refusal that printed only the offset (run 49847193608): the gate names
+# its cause rather than making the operator guess between DNS, egress and
+# certificate time. Nothing here writes, restarts or changes a source; a
+# missing tool is a note, never a failure.
+#
+# The budget (#301 follow-up). Every network probe takes its cap from the pool
+# the caller filled (time_sync_budget_reset / time_sync_budget_cap), so the
+# whole diagnose is bounded by what the refusal has left and a probe that
+# cannot be paid for prints SKIPPED instead of running. Every command
+# substitution carries its own guard: under set -e + pipefail a probe's
+# non-zero exit (a timeout(1) returning 124 included) ends the shell before
+# the refusal line, which is exactly what live run 49866164784 did five
+# seconds into this block - no packets verdict, no reason, exit 124.
 time_sync_diagnose() {
-  local s="" h=""
+  local s="" h="" cap=0 fam=4 line=""
+  log "clock: diagnose - refusal budget: ${TS_LEFT:-0}s left of ${TS_BUDGET_TOTAL:-${TIME_SYNC_REFUSAL_BUDGET_SECONDS}}s; every probe below is capped by what is left, so this refusal always prints"
   log "clock: diagnose - chrony $( { chronyd --version 2>/dev/null || true; } | head -n 1)"
-  s="$(chronyc -n tracking 2>/dev/null | sed -n 's/^Leap status[[:space:]]*:[[:space:]]*/leap status: /p' | head -n 1)"
+  log "clock: diagnose - tls-dated leg: ${TS_TLS_AGREED:-0} of ${TS_TLS_TRIED:-0} HTTPS sources within +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s (${TS_TLS_SUMMARY:-none answered})"
+  s="$(chronyc -n tracking 2>/dev/null | sed -n 's/^Leap status[[:space:]]*:[[:space:]]*/leap status: /p' | head -n 1)" || s=""
   log "clock: diagnose - ${s:-tracking unavailable}"
-  s="$(chronyc -n sources 2>/dev/null | sed -n '3,$p' | tr -s ' ' | cut -c1-120 | head -n 6)"
+  s="$(chronyc -n sources 2>/dev/null | sed -n '3,$p' | tr -s ' ' | cut -c1-120 | head -n 6)" || s=""
   if [ -n "$s" ]; then
     while IFS= read -r line; do log "clock: diagnose - source ${line}"; done <<< "$s"
   else
@@ -10053,56 +10322,76 @@ time_sync_diagnose() {
   fi
   # The NTS handshake and its certificate state, one row per source
   # (online/offline/untrusted/expired) - the only place chrony says the KE leg
-  # or the chain failed rather than the packets being lost. `sources` above is
+  # or the chain failed rather than the packets being lost. 'sources' above is
   # the UDP/123 evidence (its Reach column stays 0 while no NTP reply arrives).
-  s="$(chronyc -n authdata 2>/dev/null | sed -n '3,$p' | tr -s ' ' | cut -c1-120 | head -n 6)"
+  s="$(chronyc -n authdata 2>/dev/null | sed -n '3,$p' | tr -s ' ' | cut -c1-120 | head -n 6)" || s=""
   if [ -n "$s" ]; then
     while IFS= read -r line; do log "clock: diagnose - authdata ${line}"; done <<< "$s"
   else
     log "clock: diagnose - chronyc authdata printed no rows"
   fi
   # DNS: the sources are names, so an unresolved name is a clock failure with a
-  # resolver cause. One line per name per family.
+  # resolver cause. One line per name per family, each lookup capped: a dead
+  # resolver must not eat the budget of the packet verdict below.
   for h in nts.time.nl nts.netnod.se ptbtime1.ptb.de; do
-    if getent ahostsv4 "$h" >/dev/null 2>&1; then log "clock: diagnose - resolves4 ${h} yes"; else log "clock: diagnose - resolves4 ${h} NO"; fi
-    if getent ahostsv6 "$h" >/dev/null 2>&1; then log "clock: diagnose - resolves6 ${h} yes"; else log "clock: diagnose - resolves6 ${h} no"; fi
+    for fam in 4 6; do
+      if time_sync_budget_cap 2; then
+        cap="$TS_CAP"
+        if timeout "$cap" getent ahostsv"$fam" "$h" >/dev/null 2>&1; then
+          log "clock: diagnose - resolves${fam} ${h} yes"
+        else
+          log "clock: diagnose - resolves${fam} ${h} NO"
+        fi
+      else
+        log "clock: diagnose - resolves${fam} ${h} SKIPPED (budget spent)"
+      fi
+    done
   done
-  # The NTP leg itself: one raw 48-byte client packet per operator over UDP/123,
-  # and whether ANY reply comes back. Reach 0 in `sources` says no reply ever
-  # arrived; this says it at the packet level, which is what separates "the
-  # firewall policy is not attached" from "UDP/123 is filtered upstream"
-  # (main, 2026-12-16: prove it with one raw probe to two operators).
+  # The NTP leg itself: one raw 48-byte CLIENT packet per operator over
+  # UDP/123, and whether ANY reply comes back (time_sync_udp_probe). Reach 0 in
+  # 'sources' says no reply ever arrived; this says it at the packet level,
+  # which is what separates "the firewall policy is not attached" from
+  # "UDP/123 is filtered upstream" (main, 2026-12-16: prove it with one raw
+  # probe to two operators).
   for h in nts.time.nl ptbtime1.ptb.de; do
-    ip4="$(getent ahostsv4 "$h" 2>/dev/null | awk 'NR==1{print $1}')"
-    if [ -z "$ip4" ]; then log "clock: diagnose - udp123 ${h} no A record"; continue; fi
-    got=0
-    if exec 3<>/dev/udp/${ip4}/123 2>/dev/null; then
-      printf '\\033' >&3
-      head -c 47 /dev/zero >&3
-      got="$(timeout 4 dd bs=48 count=1 <&3 2>/dev/null | wc -c)"
-      exec 3<&- 2>/dev/null || true
-      exec 3>&- 2>/dev/null || true
+    if ! time_sync_budget_cap 5; then
+      log "clock: diagnose - udp123 ${h} SKIPPED (budget spent)"
+      continue
     fi
-    if [ "${got:-0}" -ge 48 ]; then
-      log "clock: diagnose - udp123 ${h} (${ip4}) REPLY ${got:-0} bytes"
-    else
-      log "clock: diagnose - udp123 ${h} (${ip4}) NO-REPLY after 4s"
-    fi
-  done  # The NTS-KE leg, proven by a TCP connect (bash's /dev/tcp, no package). The
-  # UDP/123 leg cannot be proven by connect, so the TCP answer is the
-  # discriminator between egress refused and server unreachable.
+    cap="$TS_CAP"
+    line="$(time_sync_udp_probe "$h" "$cap")" || line=""
+    case "$line" in
+      reply\ *) log "clock: diagnose - udp123 ${h} (${line#reply }) REPLY" ;;
+      none\ *) log "clock: diagnose - udp123 ${h} (${line#none }) NO-REPLY after ${cap}s" ;;
+      *) log "clock: diagnose - udp123 ${h} no A record (the resolver answered nothing)" ;;
+    esac
+  done
   for h in nts.time.nl nts.netnod.se ptbtime1.ptb.de; do
-    if timeout 6 bash -c "cat < /dev/null > /dev/tcp/${h}/4460" 2>/dev/null; then
+    if ! time_sync_budget_cap 5; then
+      log "clock: diagnose - tcp4460 ${h} SKIPPED (budget spent)"
+      continue
+    fi
+    cap="$TS_CAP"
+    if time_sync_tcp_probe "$h" "$cap"; then
       log "clock: diagnose - tcp4460 ${h} OPEN"
     else
       log "clock: diagnose - tcp4460 ${h} CLOSED-or-timeout"
     fi
   done
+  if [ "${TS_LEFT:-0}" -lt 1 ]; then
+    log "clock: diagnose - budget spent (${TS_BUDGET_TOTAL:-${TIME_SYNC_REFUSAL_BUDGET_SECONDS}}s); the refusal below is the verdict"
+  else
+    log "clock: diagnose - ${TS_LEFT}s of the refusal budget unused"
+  fi
 }
-
-time_sync_converge() { # wait (bounded) for a disciplined clock, then refuse
+time_sync_converge() { # NTS discipline, or the TLS-dated verdict; refuse on neither
   local waited=0 measured=""
   time_sync_install
+  # Say the bound before spending it: the clock section is the longest step
+  # before the witness, and a refusal that outlives its step names nothing
+  # (live 2026-12-16, run 49866164784). Worst case is exactly the wait plus the
+  # refusal budget - both constants, no wall-clock arithmetic.
+  log "clock: waiting up to ${TIME_SYNC_WAIT_SECONDS}s for NTS; if it does not synchronize, the TLS-dated leg and the whole diagnose are capped at ${TIME_SYNC_REFUSAL_BUDGET_SECONDS}s together, so this section costs at most $((TIME_SYNC_WAIT_SECONDS + TIME_SYNC_REFUSAL_BUDGET_SECONDS))s"
   # A while loop on purpose: the run-once acceptance pins exactly ONE C-style
   # arithmetic loop header in this script (the timer-drain loop, issue #143),
   # so the clock wait must not add a second one.
@@ -10114,9 +10403,19 @@ time_sync_converge() { # wait (bounded) for a disciplined clock, then refuse
     /usr/bin/env sleep 1
     waited=$((waited + 1))
   done
+  # NTS did not discipline the clock. That is not yet "the clock is wrong":
+  # ask the TLS-dated leg (docs/recording-witness.md, The anchor clock). The
+  # leg and the diagnose share ONE budget, so the whole refusal path is
+  # bounded by TIME_SYNC_REFUSAL_BUDGET_SECONDS and always reaches its reason.
+  time_sync_budget_reset
+  log "clock: chrony did not synchronize within ${TIME_SYNC_WAIT_SECONDS}s - asking the TLS-dated leg (two independent HTTPS sources must agree within +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s; ${TIME_SYNC_REFUSAL_BUDGET_SECONDS}s for the leg and the diagnose together)"
+  if time_sync_tls_agree; then
+    log "clock: synchronized (TLS-dated leg: ${TS_TLS_AGREED} of ${TS_TLS_TRIED} independent HTTPS sources agree with the local clock within +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s: ${TS_TLS_SUMMARY}); NTS is NOT disciplined this run, so nothing steps the clock until UDP/123 returns - the witness keeps its own clock verdict"
+    return 0
+  fi
   measured="$(time_sync_offset)"
   time_sync_diagnose
-  die "clock: chrony did not synchronize within ${TIME_SYNC_WAIT_SECONDS}s (last measured offset: ${measured:-none}) - refusing to provision with an undisciplined clock (the witness's skew bound, freshness clocks and ack windows all read it; check egress UDP/123 and TCP/4460 for NTS-KE)"
+  die "clock: the anchor clock is unverified - chrony did not synchronize within ${TIME_SYNC_WAIT_SECONDS}s and the TLS-dated leg did not confirm it (last measured offset: ${measured:-none}; ${TS_TLS_AGREED:-0} of ${TS_TLS_TRIED:-0} HTTPS sources within +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s: ${TS_TLS_SUMMARY:-no source answered}) - refusing to provision with an unverified clock (the witness's skew bound, freshness clocks and ack windows all read it; check egress UDP/123 and TCP/4460 for NTS-KE, and TCP/443 plus the system CA store for the TLS-dated leg)"
 }
 # --- END CLOCK DISCIPLINE ---
 
