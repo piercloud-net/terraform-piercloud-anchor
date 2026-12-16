@@ -10199,7 +10199,9 @@ time_sync_tls_agree() { # no argument: draws on the pool reset by the caller
   local url="" host="" line="" verdict="" detail="" epoch="" now="" skew="" abs="" cap="" agree=0 tried=0 summary=""
   TS_TLS_AGREED=0
   TS_TLS_TRIED=0
+  TS_TLS_ANSWERED=0
   TS_TLS_SUMMARY=""
+  TS_TLS_EPOCHS=""
   for url in $TIME_SYNC_TLS_SOURCES; do
     host="${url#https://}"
     host="${host%%/*}"
@@ -10233,6 +10235,8 @@ time_sync_tls_agree() { # no argument: draws on the pool reset by the caller
       log "clock: tls - ${host} date ${epoch} offset ${skew}s -> DISAGREES (tolerance +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s)"
     fi
     summary="${summary}${summary:+; }${host} ${skew}s"
+    TS_TLS_EPOCHS="${TS_TLS_EPOCHS}${TS_TLS_EPOCHS:+ }${host}=${epoch}"
+    TS_TLS_ANSWERED=$(( TS_TLS_ANSWERED + 1 ))
   done
   TS_TLS_AGREED="$agree"
   TS_TLS_TRIED="$tried"
@@ -10299,7 +10303,82 @@ time_sync_tcp_probe() { # $1 = name, $2 = cap seconds -> 0 when it answered
   timeout "${2:-6}" bash -c "cat < /dev/null > /dev/tcp/$1/4460" 2>/dev/null
 }
 
-# time_sync_diagnose - one bounded, non-secret line set naming WHY the clock
+# time_sync_tls_consensus - agreement BETWEEN the sources, never with the local
+# clock (a wrong clock cannot agree with anybody, so "2 of 3 agree" has to mean
+# "two sources say the same time as each other"). Sets TS_CONSENSUS_EPOCH (the
+# mean of the largest agreeing cluster) and TS_CONSENSUS_N (its size); returns 0
+# only when that cluster holds at least two sources.
+time_sync_tls_consensus() {
+  local item="" host="" epoch="" k=0 m=0 n=0 cluster=0 total=0 diff=0 abs=0 best_n=0 best_sum=0
+  local -a epochs=()
+  TS_CONSENSUS_EPOCH=""
+  TS_CONSENSUS_N=0
+  for item in ${TS_TLS_EPOCHS:-}; do
+    epoch="${item#*=}"
+    case "$epoch" in
+      ''|'*'[!0-9]'*') continue ;;
+    esac
+    epochs+=("$epoch")
+  done
+  n=${#epochs[@]}
+  [ "$n" -ge 2 ] || return 1
+  # N is three at most, so the cluster check is a two-level while, not a
+  # C-style header (the run-once acceptance pins exactly ONE of those).
+  k=0
+  while [ "$k" -lt "$n" ]; do
+    cluster=0
+    total=0
+    m=0
+    while [ "$m" -lt "$n" ]; do
+      diff=$(( ${epochs[$m]} - ${epochs[$k]} ))
+      abs="$diff"
+      if [ "$abs" -lt 0 ]; then abs=$(( -abs )); fi
+      if [ "$abs" -le "$TIME_SYNC_TLS_TOLERANCE_SECONDS" ]; then
+        cluster=$(( cluster + 1 ))
+        total=$(( total + ${epochs[$m]} ))
+      fi
+      m=$(( m + 1 ))
+    done
+    if [ "$cluster" -gt "$best_n" ]; then
+      best_n="$cluster"
+      best_sum="$total"
+    fi
+    k=$(( k + 1 ))
+  done
+  [ "$best_n" -ge 2 ] || return 1
+  TS_CONSENSUS_N="$best_n"
+  TS_CONSENSUS_EPOCH=$(( best_sum / best_n ))
+  return 0
+}
+
+# time_sync_step_clock - set the system clock to $1 (epoch seconds) and say what
+# changed. This is pc-install clock's semantics (the installer corrects; the
+# anchor's ruling of 2026-12-16 is the same), used ONLY in the fallback path and
+# ONCE per run, because a clock nobody can discipline never becomes right on its
+# own. The gate does not trust its own step: the caller re-reads the TLS-dated
+# leg afterwards and refuses unless the clock now agrees.
+time_sync_step_clock() { # $1 = epoch seconds; sets nothing, returns 1 when the step was refused
+  local target="$1" before_iso="" after_iso=""
+  before_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || before_iso="unknown"
+  if ! date -u -s "@${target}" >/dev/null 2>&1; then
+    warn "clock: date(1) refused the step to @${target} - the local clock is unchanged"
+    return 1
+  fi
+  after_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || after_iso="unknown"
+  log "clock: stepped the system clock ${before_iso} -> ${after_iso} (target @${target}, the mean of ${TS_CONSENSUS_N} TLS-dated sources that agreed with each other)"
+  # The RTC: best effort and never a failure - a VM may expose none, and
+  # chrony's rtcsync writes it on its own cadence anyway.
+  if command -v hwclock >/dev/null 2>&1; then
+    if hwclock -w >/dev/null 2>&1; then
+      log "clock: the RTC was written to match the stepped clock"
+    else
+      warn "clock: hwclock -w failed - the RTC is unchanged (chrony's rtcsync writes it on its own cadence)"
+    fi
+  fi
+  return 0
+}
+
+# time_sync_diagnose - one bounded, non-secret line set naming WHY the clock# time_sync_diagnose - one bounded, non-secret line set naming WHY the clock
 # gate refused: what chrony selected, which names resolved, whether the NTS
 # legs answer, and what the TLS-dated leg measured. Added 2026-12-16 after a
 # live refusal that printed only the offset (run 49847193608): the gate names
@@ -10392,8 +10471,10 @@ time_sync_diagnose() {
     log "clock: diagnose - ${TS_LEFT}s of the refusal budget unused"
   fi
 }
-time_sync_converge() { # NTS discipline, or the TLS-dated verdict; refuse on neither
+time_sync_converge() { # NTS discipline, or the TLS-dated verdict (one guarded step); refuse on neither
   local waited=0 measured=""
+  # ONCE per run, not once per call: a re-entered gate must not step again.
+  TS_STEPPED="${TS_STEPPED:-0}"
   time_sync_install
   # Say the bound before spending it: the clock section is the longest step
   # before the witness, and a refusal that outlives its step names nothing
@@ -10420,6 +10501,33 @@ time_sync_converge() { # NTS discipline, or the TLS-dated verdict; refuse on nei
   if time_sync_tls_agree; then
     log "clock: synchronized (TLS-dated leg: ${TS_TLS_AGREED} of ${TS_TLS_TRIED} independent HTTPS sources agree with the local clock within +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s: ${TS_TLS_SUMMARY}); NTS is NOT disciplined this run, so nothing steps the clock until UDP/123 returns - the witness keeps its own clock verdict"
     return 0
+  fi
+  # The NTS leg is recorded, never a pass condition (owner ruling 2026-12-16):
+  # this box's network carries no UDP/123 reply, and the KE leg is partly closed
+  # this run. It is a warning with its own tracking issue, not a second veto -
+  # the clock question is answered by the TLS-dated leg below.
+  warn "clock: the NTS leg is unusable this run (UDP/123 got NO reply, the KE leg is partly closed) - recorded as a warning, NOT a pass condition; netcup UDP/123 is tracked separately"
+  if [ "${TS_STEPPED:-0}" -eq 0 ]; then
+    # The installer's semantics, guarded: a clock the sources agree on and the
+    # box does not is corrected ONCE per run, from the consensus of the sources
+    # (never from one), and only when NTS could not discipline it - we are here
+    # because it did not. pc-install clock does exactly this on the install
+    # path; the anchor ruling of 2026-12-16 is the same, plus the re-read below.
+    if time_sync_tls_consensus; then
+      warn "clock: the local clock disagrees with every TLS-dated source and NTS cannot discipline it - stepping the clock ONCE from the ${TS_CONSENSUS_N} sources that agree with each other (now ${TS_TLS_SUMMARY})"
+      TS_STEPPED=1
+      time_sync_step_clock "$TS_CONSENSUS_EPOCH" || true
+      # A step is not its own evidence: re-read the leg against the NEW clock
+      # and refuse unless it agrees. One fresh, bounded pool for the re-read.
+      time_sync_budget_reset
+      if time_sync_tls_agree; then
+        log "clock: synchronized (TLS-dated leg AFTER the step: ${TS_TLS_AGREED} of ${TS_TLS_TRIED} independent HTTPS sources agree with the local clock within +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s: ${TS_TLS_SUMMARY}); NTS is NOT disciplined this run, so nothing steps the clock again until UDP/123 returns"
+        return 0
+      fi
+      warn "clock: the clock was stepped, but the TLS-dated leg still disagrees (${TS_TLS_AGREED} of ${TS_TLS_TRIED} within +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s: ${TS_TLS_SUMMARY}) - refusing rather than trusting the step"
+    else
+      warn "clock: the TLS-dated sources do not even agree with EACH OTHER (${TS_TLS_SUMMARY:-no source answered}) - no step is taken from a split set"
+    fi
   fi
   measured="$(time_sync_offset)"
   time_sync_diagnose

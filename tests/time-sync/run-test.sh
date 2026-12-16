@@ -52,6 +52,7 @@ sed -n "$((begin_line + 1)),$((end_line - 1))p" "${PROVISION}" >"${WORK}/span.sr
 
 # The span calls provision's log/die; stub them so a refusal is observable.
 log() { printf '[time-sync] %s\n' "$*"; }
+warn() { printf '[time-sync] WARNING: %s\n' "$*"; }
 die() { printf 'REFUSED: %s\n' "$*"; exit 1; }
 source "${WORK}/span.src"
 
@@ -298,6 +299,117 @@ time_sync_tcp_probe 127.0.0.1 1 || tcp_rc=$?
 is "a closed TCP probe returns its verdict without aborting" "1" "${tcp_rc}"
 time_sync_udp_probe() { printf 'none 192.0.2.1\n'; return 0; }
 time_sync_tcp_probe() { return 1; }
+TIME_SYNC_WAIT_SECONDS=0
+TIME_SYNC_REFUSAL_BUDGET_SECONDS=60
+
+# -- (i) the guarded step (dev7, owner ruling 2026-12-16) -------------------
+# Consensus is measured BETWEEN the sources (a wrong local clock cannot agree
+# with anybody), so this matrix is pure arithmetic and needs no network.
+TS_TLS_EPOCHS="www.google.com=1000 www.apple.com=1001 www.debian.org=1002"
+rc=0; time_sync_tls_consensus || rc=$?
+is "three sources within 2 s of each other are a consensus" "0" "${rc}"
+is "the consensus names its size" "3" "${TS_CONSENSUS_N}"
+is "the consensus is their mean" "1001" "${TS_CONSENSUS_EPOCH}"
+TS_TLS_EPOCHS="www.google.com=1000 www.apple.com=1001 www.debian.org=1500"
+rc=0; time_sync_tls_consensus || rc=$?
+is "a split set still has a two-source consensus" "0" "${rc}"
+is "the outlier is not in it" "2" "${TS_CONSENSUS_N}"
+TS_TLS_EPOCHS="www.google.com=1000 www.apple.com=1100 www.debian.org=1200"
+rc=0; time_sync_tls_consensus || rc=$?
+is "a set with no agreement is no consensus" "1" "${rc}"
+TS_TLS_EPOCHS="www.google.com=1000"
+rc=0; time_sync_tls_consensus || rc=$?
+is "ONE source is never a consensus" "1" "${rc}"
+TS_TLS_EPOCHS=""
+rc=0; time_sync_tls_consensus || rc=$?
+is "no source is no consensus" "1" "${rc}"
+# The real stepper refuses an unusable target without touching the clock.
+step_rc=0
+time_sync_step_clock "" >/dev/null 2>&1 || step_rc=$?
+is "a step to an unusable target is refused, not attempted" "1" "${step_rc}"
+
+# The converge orchestration: disagree -> one step -> re-read -> pass, and the
+# two refusals around it. The leg and the stepper are the seams here.
+STEP_CALLS="${WORK}/step.calls"
+time_sync_step_clock() { printf '%s\n' "$1" >>"${STEP_CALLS}"; return 0; }
+LEG_PLAN=""
+time_sync_tls_agree() {
+  case "${LEG_PLAN}" in
+    disagree-then-agree)
+      if [ -s "${STEP_CALLS}" ]; then
+        TS_TLS_AGREED=3; TS_TLS_TRIED=3; TS_TLS_ANSWERED=3
+        TS_TLS_SUMMARY="www.google.com 0s; www.apple.com 0s; www.debian.org 0s"
+        return 0
+      fi
+      TS_TLS_AGREED=0; TS_TLS_TRIED=3; TS_TLS_ANSWERED=3
+      TS_TLS_EPOCHS="www.google.com=1000 www.apple.com=1001 www.debian.org=1002"
+      TS_TLS_SUMMARY="www.google.com -63s; www.apple.com -63s; www.debian.org -63s"
+      return 1
+      ;;
+    disagree-always)
+      TS_TLS_AGREED=0; TS_TLS_TRIED=3; TS_TLS_ANSWERED=3
+      TS_TLS_EPOCHS="www.google.com=1000 www.apple.com=1001 www.debian.org=1002"
+      TS_TLS_SUMMARY="www.google.com -63s; www.apple.com -63s; www.debian.org -63s"
+      return 1
+      ;;
+    split)
+      TS_TLS_AGREED=0; TS_TLS_TRIED=3; TS_TLS_ANSWERED=3
+      TS_TLS_EPOCHS="www.google.com=1000 www.apple.com=1100 www.debian.org=1200"
+      TS_TLS_SUMMARY="www.google.com -63s; www.apple.com 37s; www.debian.org 137s"
+      return 1
+      ;;
+    *) return 1 ;;
+  esac
+}
+time_sync_udp_probe() { printf 'none 192.0.2.1\n'; return 0; }
+time_sync_tcp_probe() { return 1; }
+
+: >"${STEP_CALLS}"
+LEG_PLAN=disagree-then-agree
+TIME_SYNC_WAIT_SECONDS=0
+rc=0; converge_out="$(time_sync_converge 2>&1)" || rc=$?
+is "a clock the sources agree on is stepped and then passes" "0" "${rc}"
+is "the step happened exactly once" "1" "$(wc -l <"${STEP_CALLS}" | tr -d ' ')"
+has "the step target is the sources' consensus" "1001" "$(cat "${STEP_CALLS}")"
+has "the pass is the POST-step read, named as such" "TLS-dated leg AFTER the step" "${converge_out}"
+has "the pass still discloses that NTS is not disciplined" "NTS is NOT disciplined this run" "${converge_out}"
+has "NTS reachability is a warning, never a pass condition" "NOT a pass condition" "${converge_out}"
+
+: >"${STEP_CALLS}"
+LEG_PLAN=disagree-always
+rc=0; converge_out="$(time_sync_converge 2>&1)" || rc=$?
+is "a step the re-read does not confirm still refuses" "1" "${rc}"
+has "the refusal says the step was not trusted" "refusing rather than trusting the step" "${converge_out}"
+
+: >"${STEP_CALLS}"
+LEG_PLAN=split
+rc=0; converge_out="$(time_sync_converge 2>&1)" || rc=$?
+is "sources that disagree with each other refuse" "1" "${rc}"
+is "a split set is never stepped from" "0" "$(wc -l <"${STEP_CALLS}" | tr -d ' ')"
+has "the refusal names the split" "do not even agree with EACH OTHER" "${converge_out}"
+
+# One step per run: a gate that already stepped does not step again.
+: >"${STEP_CALLS}"
+TS_STEPPED=1
+LEG_PLAN=disagree-always
+rc=0; ( time_sync_converge ) >/dev/null 2>&1 || rc=$?
+is "a run that already stepped does not step again" "0" "$(wc -l <"${STEP_CALLS}" | tr -d ' ')"
+TS_STEPPED=0
+
+# Hand the real seams back for the sections below (the stubs above are the
+# step path's, not the gate's).
+source "${WORK}/span.src"
+log() { printf '[time-sync] %s\n' "$*"; }
+warn() { printf '[time-sync] WARNING: %s\n' "$*"; }
+die() { printf 'REFUSED: %s\n' "$*"; exit 1; }
+time_sync_tls_sample() { printf 'fail no TLS answer (harness)\n'; return 0; }
+time_sync_udp_probe() { printf 'none 192.0.2.1\n'; return 0; }
+time_sync_tcp_probe() { return 1; }
+chronyc() { return 1; }
+chronyd() { printf 'chronyd (chrony) version 4.6.1 (+CMDMON +NTP +NTS)\n'; }
+apt-get() { return 0; }
+systemctl() { return 0; }
+CHRONY_CONF="${WORK}/chrony.conf"
 TIME_SYNC_WAIT_SECONDS=0
 TIME_SYNC_REFUSAL_BUDGET_SECONDS=60
 
