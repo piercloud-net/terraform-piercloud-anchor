@@ -58,21 +58,21 @@ has "chrony config relaxes the certificate time check for the first updates only
 # TM-1/RT-3: a plaintext NTP source left in the config is a PERMANENT
 # unauthenticated clock (nothing retires it), so no pool or server line may
 # exist without nts. This fails at 941a4ec (the pool line is unconditional).
-plain_sources="$(printf '%s\n' "${conf}" | grep -E '^(pool|server|peer)[[:space:]]' | grep -vE '[[:space:]]nts( -4)?$' || true)"
+plain_sources="$(printf '%s\n' "${conf}" | grep -E '^(pool|server|peer)[[:space:]]' | grep -vE '[[:space:]]nts( ipv4)?$' || true)"
 is "chrony config renders no plaintext NTP server or pool" "" "${plain_sources}"
 if printf '%s\n' "${conf}" | grep -qE '^pool[[:space:]]'; then
   bad "chrony config still carries a plain NTP pool (a permanent unauthenticated source)"
 else
   ok "chrony config carries no plain NTP pool"
 fi
-nts_count="$(printf '%s\n' "${conf}" | grep -cE '^server .* nts( -4)?$' || true)"
+nts_count="$(printf '%s\n' "${conf}" | grep -cE '^server .* nts( ipv4)?$' || true)"
 is "the config uses several authenticated sources (outlier rejection)" "3" "${nts_count}"
 # Every source pins the address family: the box's IPv6 egress delivers nothing
 # while the AAAA records sort first, so an unpinned name is a blind clock
 # (live 2026-12-16, run 49853946217: Reach 0 on all three, TCP/4460 fine over v4).
-nts_v4_count="$(printf '%s\n' "${conf}" | grep -cE '^server .* nts -4$' || true)"
+nts_v4_count="$(printf '%s\n' "${conf}" | grep -cE '^server .* nts ipv4$' || true)"
 is "every authenticated source is pinned to IPv4" "3" "${nts_v4_count}"
-nts_unpinned="$(printf '%s\n' "${conf}" | grep -E '^server .* nts$' | grep -vE ' nts -4$' || true)"
+nts_unpinned="$(printf '%s\n' "${conf}" | grep -E '^server .* nts$' | grep -vE ' nts ipv4$' || true)"
 is "no authenticated source is left family-unpinned" "" "${nts_unpinned}"
 # The first-boot relaxation is chrony 4.0+ only: an older box must be REFUSED
 # rather than rendered a directive its chrony silently ignores.
