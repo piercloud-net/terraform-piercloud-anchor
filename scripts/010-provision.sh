@@ -9943,16 +9943,20 @@ nocerttimecheck 1
 # the German national metrology institute (PTB). None of them is a hosting
 # or edge provider, which the provisioning-surface grep also enforces.
 #
-# -4 is not cosmetic (#302 diagnose, live run 2026-12-16 run 49853946217):
-# all three names answer AAAA, chrony 4.6.1 walks the AAAA records first, and
-# this box's IPv6 egress does not deliver a packet - every source sat at
-# Reach 0 with NTS-KE offline while TCP/4460 to the same names answered over
-# IPv4. Pinning the family is the small fix that keeps NTS and every other
-# property (three operators, no plaintext source) exactly as decided; the
-# diagnosis that found it ships beside it.
-server nts.time.nl iburst nts -4
-server nts.netnod.se iburst nts -4
-server ptbtime1.ptb.de iburst nts -4
+# `ipv4` is not cosmetic (#302 diagnose, live run 2026-12-16 run 49853946217):
+# all three names answer AAAA, chrony walks the AAAA records first, and this
+# box's IPv6 egress does not deliver a packet - every source sat at Reach 0
+# with NTS-KE offline while TCP/4460 to the same names answered over IPv4.
+# Pinning the family keeps NTS and every other property (three operators, no
+# plaintext source) exactly as decided. The spelling matters: chrony 4.6.1
+# (Debian trixie, the installed build) REJECTS the `-4` server option with
+# "Could not parse server directive", and a rejected config is a chrony that
+# does not start at all (live run 2026-12-16 run 49859089379 failed exactly
+# that way); `ipv4` is the option this build parses, proven in
+# debian:trixie-slim's own chrony 4.6.1 before it was written here.
+server nts.time.nl iburst nts ipv4
+server nts.netnod.se iburst nts ipv4
+server ptbtime1.ptb.de iburst nts ipv4
 TIME_SYNC_CONF_EOF
 }
 
@@ -10002,6 +10006,11 @@ time_sync_install() { # install + enable chrony and render the config
   time_sync_render_conf >"$tmp"
   chmod 0644 "$tmp"
   if [ "$(id -u)" -eq 0 ]; then chown root:root "$tmp"; fi
+  # Keep the previous config: a rendered config this chrony REFUSES is a chrony
+  # that will not start, and a refused config used to leave the box with no
+  # clock discipline at all (live 2026-12-16, run 49859089379: the `-4` option
+  # chrony 4.6.1 does not parse). The new file lands only if chrony accepts it.
+  if [ -f "$CHRONY_CONF" ]; then cp -f "$CHRONY_CONF" "${CHRONY_CONF}.prev"; fi
   mv "$tmp" "$CHRONY_CONF"
   # chrony and systemd-timesyncd both want the clock: mask the unauthenticated
   # one so a later package action cannot put it back in charge.
@@ -10009,8 +10018,20 @@ time_sync_install() { # install + enable chrony and render the config
   systemctl mask systemd-timesyncd >/dev/null 2>&1 || true
   systemctl enable chrony >/dev/null 2>&1 || systemctl enable chronyd >/dev/null 2>&1 \
     || die "clock: cannot enable chrony - the anchor clock cannot be disciplined (#281)"
-  systemctl restart chrony >/dev/null 2>&1 || systemctl restart chronyd >/dev/null 2>&1 \
-    || die "clock: cannot start chrony - the anchor clock cannot be disciplined (#281)"
+  if ! { systemctl restart chrony >/dev/null 2>&1 || systemctl restart chronyd >/dev/null 2>&1; }; then
+    local why
+    why="$(journalctl -u chrony -u chronyd -n 5 --no-pager 2>/dev/null | grep -i "fatal\|parse" | tail -n 1 || true)"
+    if [ -f "${CHRONY_CONF}.prev" ]; then
+      cp -f "${CHRONY_CONF}.prev" "$CHRONY_CONF"
+      rm -f "${CHRONY_CONF}.prev"
+      if systemctl restart chrony >/dev/null 2>&1 || systemctl restart chronyd >/dev/null 2>&1; then
+        die "clock: the installed chrony refused the rendered config, so the PREVIOUS one was restored and chrony is running again (${why:-no journal line}); fix the render, do not re-run blindly (#302)"
+      fi
+      die "clock: the installed chrony refused the rendered config AND the previous one no longer starts (${why:-no journal line}) - the anchor has no clock discipline until this is fixed (#302)"
+    fi
+    die "clock: cannot start chrony - the anchor clock cannot be disciplined (#281) (${why:-no journal line})"
+  fi
+  rm -f "${CHRONY_CONF}.prev"
 }
 
 # time_sync_diagnose - one bounded, non-secret line set naming WHY the clock
