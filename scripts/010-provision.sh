@@ -9942,9 +9942,17 @@ nocerttimecheck 1
 # Three independent operators on purpose: NLnet Labs (NL), Netnod (SE) and
 # the German national metrology institute (PTB). None of them is a hosting
 # or edge provider, which the provisioning-surface grep also enforces.
-server nts.time.nl iburst nts
-server nts.netnod.se iburst nts
-server ptbtime1.ptb.de iburst nts
+#
+# -4 is not cosmetic (#302 diagnose, live run 2026-12-16 run 49853946217):
+# all three names answer AAAA, chrony 4.6.1 walks the AAAA records first, and
+# this box's IPv6 egress does not deliver a packet - every source sat at
+# Reach 0 with NTS-KE offline while TCP/4460 to the same names answered over
+# IPv4. Pinning the family is the small fix that keeps NTS and every other
+# property (three operators, no plaintext source) exactly as decided; the
+# diagnosis that found it ships beside it.
+server nts.time.nl iburst nts -4
+server nts.netnod.se iburst nts -4
+server ptbtime1.ptb.de iburst nts -4
 TIME_SYNC_CONF_EOF
 }
 
