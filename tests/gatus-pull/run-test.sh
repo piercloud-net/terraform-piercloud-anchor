@@ -38,7 +38,20 @@
 #       a remote manifest declaring file:// is red);
 #   (k) install/disable: 0755 script, 0600 env, seeded fragment, hardened
 #       units with flock + jitter, and disable removes the artifacts;
-#   (l) no secret (NTFY_TOKEN) is ever logged.
+#   (l) no secret (NTFY_TOKEN) is ever logged;
+#   (n) the Cloudflare banner (owner 2026-12-18: "yes C"): Gatus has no third
+#       endpoint state, so the component's severity rides the page-wide
+#       announcements banner in a config-dir file the puller owns - warning for
+#       degraded_performance, outage for partial/major_outage, cleared when the
+#       component is operational AND cleared (never stale) when the document is
+#       unreadable, malformed, about another component or an unrecognised
+#       status; the timestamp is the first observation so an unchanged banner
+#       is byte-identical; third-party text is squeezed into a charset (no
+#       quote, $, backslash, markdown/HTML punctuation); the file's strict
+#       grammar refuses everything the renderer would not have written; a
+#       config.yaml that owns announcements is not fought over; and the path is
+#       refused outside Gatus's config directory. The row accepts
+#       degraded_performance as up, so red there is a real outage.
 set -euo pipefail
 
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -62,7 +75,7 @@ command -v python3 >/dev/null 2>&1 || { printf 'FAIL python3 is required\n'; exi
 
 pass=0
 fail=0
-MIN_CHECKS=294
+MIN_CHECKS=362
 ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
 is()  { # $1 label, $2 expected, $3 actual
@@ -138,11 +151,32 @@ lacks "module renders no row against our own edge" "$(cat "${WORK}/module.py")" 
 lacks "module's row target is not our edge" "$(cat "${WORK}/module.py")" 'PUBLIC_EDGE_URL = "https://edge'
 has "module grades the component body, not only the status" "$(cat "${WORK}/module.py")" 'PUBLIC_EDGE_CONDITIONS = ('
 has "module grades the document's component IDENTITY in the body" "$(cat "${WORK}/module.py")" '    "[BODY].component.id == %s" % PUBLIC_EDGE_COMPONENT,'
-has "module accepts operational" "$(cat "${WORK}/module.py")" '    "[BODY].component.status == any(operational, under_maintenance)",'
+has "module accepts operational" "$(cat "${WORK}/module.py")" 'any(operational, under_maintenance, degraded_performance)'
 has "module's grammar pins the row's url to that target" "$(cat "${WORK}/module.py")" "if name == \"public edge\" and fields[\"url\"] != PUBLIC_EDGE_URL:"
 has "module polls the third party every 300 s" "$(cat "${WORK}/module.py")" 'PUBLIC_EDGE_INTERVAL = "300s"'
 has "module renders the row monitor-only" "$(cat "${WORK}/module.py")" 'rows.append(render_row("public edge", "platform", entry["url"], False))'
-has "module derives the shared gate login path" "$(cat "${WORK}/module.py")" "https://id.%s.piercloud.net/login"
+# (option C, owner 2026-12-18: "yes C") Gatus has no non-binary endpoint
+# state, so Cloudflare's severity rides the page-wide announcements banner: the
+# puller owns a SECOND config-dir file, derives the incident title + link from
+# Statuspage, and clears rather than leaving a stale claim. The row accepts
+# degraded_performance as UP (asserted above) so red means an outage.
+MODULE_TEXT="$(cat "${WORK}/module.py")"
+has "module names the puller-owned announcements env" "$MODULE_TEXT" "GATUS_PULL_ANNOUNCE"
+has "module pins the incidents document under the status page" "$MODULE_TEXT" 'PUBLIC_EDGE_INCIDENTS_URL = PUBLIC_EDGE_STATUS_PAGE + "api/v2/incidents/unresolved.json"'
+has "module splits Statuspage's closed set into green/amber/red" "$MODULE_TEXT" 'PUBLIC_EDGE_AMBER = frozenset(("degraded_performance",))'
+has "module reddens the row only on a real outage" "$MODULE_TEXT" 'PUBLIC_EDGE_RED = frozenset(("partial_outage", "major_outage"))'
+has "module reads the pinned component document" "$MODULE_TEXT" "def cloudflare_component"
+has "module requires the incident to name OUR component" "$MODULE_TEXT" 'entry.get("id") == PUBLIC_EDGE_COMPONENT'
+has "module squeezes third-party text into a charset" "$MODULE_TEXT" "def _safe_third_party_text"
+has "module keeps the link when the title is long" "$MODULE_TEXT" "def _announcement_message"
+has "module renders the banner file" "$MODULE_TEXT" "def render_announcements"
+has "module has a strict grammar for that file" "$MODULE_TEXT" "def verify_announcements_text"
+has "module keeps the banner timestamp stable across runs" "$MODULE_TEXT" '"announce_since"'
+has "module clears the banner instead of keeping a stale one" "$MODULE_TEXT" 'state.pop("announce_hash", None)'
+has "module writes the banner only on a change" "$MODULE_TEXT" "if read_text(cfg.announce) != candidate:"
+has "module never fights a config.yaml that owns announcements" "$MODULE_TEXT" "def config_declares_announcements"
+has "module keeps the banner path beside the config" "$MODULE_TEXT" '"the announcements path must sit in Gatus'
+has "module derives the shared gate login path" "$MODULE_TEXT" "https://id.%s.piercloud.net/login"
 has "module requires the site class" "$(cat "${WORK}/module.py")" "type must be one of: public, shared, private"
 has "module cross-checks the class namespace" "$(cat "${WORK}/module.py")" "type public requires a <site>-<alias>.piercloud.site url"
 lacks "no --max-redirs value other than 0" "$(cat "${WORK}/module.py")" '"--max-redirs", "10"'
@@ -343,6 +377,7 @@ new_case() {
   rm -rf "$CASE"
   mkdir -p "$CASE/curl"
   FRAGMENT="$CASE/tenant-endpoints.yaml"
+  ANNOUNCE="$CASE/announcements.yaml"
   STATE="$CASE/gatus-pull.state"
   CONFIG="$CASE/config.yaml"
   printf 'endpoints:\n' >"$CONFIG"
@@ -352,6 +387,7 @@ new_case() {
     printf 'GATUS_PULL_TENANT_URL=file://%s/tenant.json\n' "$CASE"
     printf 'GATUS_PULL_PLATFORM_URL=file://%s/platform.json\n' "$CASE"
     printf 'GATUS_PULL_FRAGMENT=%s\n' "$FRAGMENT"
+    printf 'GATUS_PULL_ANNOUNCE=%s\n' "$ANNOUNCE"
     printf 'GATUS_PULL_CONFIG=%s\n' "$CONFIG"
     printf 'GATUS_PULL_STATE=%s\n' "$STATE"
     printf 'GATUS_PULL_STATUS_URL=http://127.0.0.1:%s/api/v1/endpoints/statuses\n' "$PORT"
@@ -645,7 +681,9 @@ lacks "platform edge: the row no longer probes our own edge" "$(row_block 'publi
 has "platform edge: platform group" "$(row_block 'public edge')" "    group: platform"
 has "platform edge: 300 s cadence" "$(row_block 'public edge')" "    interval: 300s"
 has "platform edge: status condition" "$(row_block 'public edge')" '      - "[STATUS] == 200"'
-has "platform edge: body condition on the component" "$(row_block 'public edge')" '      - "[BODY].component.status == any(operational, under_maintenance)"'
+has "platform edge: body condition on the component" "$(row_block 'public edge')" '      - "[BODY].component.status == any(operational, under_maintenance, degraded_performance)"'
+has "platform edge: a degraded component keeps the row green (the banner carries the severity)" "$(row_block 'public edge')" 'any(operational, under_maintenance, degraded_performance)'
+lacks_row "platform edge: a real outage is not accepted as up" "public edge" 'degraded_performance, partial_outage'
 has "platform edge: body condition pins the component identity" "$(row_block 'public edge')" '      - "[BODY].component.id == 5wnz34mhfhrk"'
 has "platform edge: 200 alone is not enough" "$(row_block 'public edge')" '[BODY].component.status'
 has "platform edge: redirects not followed" "$(row_block 'public edge')" "      ignore-redirect: true"
@@ -1063,8 +1101,202 @@ mutation_tooth "pinned target: dropping the body identity condition is refused" 
   "${WORK}/mut-body-status-drop-id.yaml" "$PINNED_ID" '      - "[STATUS] == 200"' \
   "non-canonical condition"
 mutation_tooth "pinned target: grading an outage as green is refused" \
-  "${WORK}/mut-status-widened.yaml" 'any(operational, under_maintenance)"' \
-  'any(operational, under_maintenance, major_outage)"' "non-canonical condition"
+  "${WORK}/mut-status-widened.yaml" 'any(operational, under_maintenance, degraded_performance)"' \
+  'any(operational, under_maintenance, degraded_performance, major_outage)"' "non-canonical condition"
+mutation_tooth "pinned target: dropping degraded_performance from the row is refused" \
+  "${WORK}/mut-status-narrowed.yaml" 'any(operational, under_maintenance, degraded_performance)"' \
+  'any(operational, under_maintenance)"' "non-canonical condition"
+
+# ---- (n) the Cloudflare banner (option C, owner 2026-12-18: "yes C") ------
+# Gatus has no non-binary endpoint state (v5.38.0: a Result carries a boolean
+# success, an event is HEALTHY or UNHEALTHY), so the component's severity rides
+# the one severity surface it has: the page-wide announcements banner, which is
+# static YAML in the config DIRECTORY that Gatus deep-merges and reloads. The
+# puller owns that file, writes it from Cloudflare's own report, and CLEARS it
+# rather than leaving a stale claim - the row, which reads the same document,
+# is the red one. Every tooth below drives the real module end to end.
+CF_COMPONENT_URL="https://www.cloudflarestatus.com/api/v2/components/5wnz34mhfhrk.json"
+CF_INCIDENTS_URL="https://www.cloudflarestatus.com/api/v2/incidents/unresolved.json"
+cf_component() { # $1 status, $2 name (default CDN/Cache)
+  printf '{"component":{"id":"5wnz34mhfhrk","name":"%s","status":"%s","group":"Cloudflare Sites and Services"}}\n' "${2:-CDN/Cache}" "$1" \
+    | stub_fixture "$CF_COMPONENT_URL" body
+}
+cf_component_foreign() { # a document about a DIFFERENT component
+  printf '{"component":{"id":"abcd1234","name":"CDN/Cache","status":"%s"}}\n' "$1" \
+    | stub_fixture "$CF_COMPONENT_URL" body
+}
+cf_incidents() { # $1 incident id, $2 title, $3 component id (default the pinned one)
+  printf '{"incidents":[{"id":"%s","name":"%s","status":"identified","components":[{"id":"%s"}]}]}\n' \
+    "$1" "$2" "${3:-5wnz34mhfhrk}" | stub_fixture "$CF_INCIDENTS_URL" body
+}
+cf_garbage() { printf 'not json\n' | stub_fixture "$1" body; }
+cf_no_documents() {
+  rm -f "$CASE/curl/$(stub_key "$CF_COMPONENT_URL").body" "$CASE/curl/$(stub_key "$CF_INCIDENTS_URL").body"
+}
+announce_last() { tail -1 "$ANNOUNCE" 2>/dev/null || true; }
+
+new_case banner
+python3 "$HARNESS_DIR/fixtures.py" tenant disabled-optout >"$CASE/tenant.json"
+python3 "$HARNESS_DIR/fixtures.py" platform edge >"$CASE/platform.json"
+cf_no_documents
+seed_once
+rc="$(pull_rc)"
+is "banner: pull exits 0 with no Cloudflare document" "0" "$rc"
+is "banner: an unreadable status document CLEARS the banner" "announcements: []" "$(announce_last)"
+has "banner: the clear logs its reason" "$(cat "$CASE/stderr.log")" "the Cloudflare component document is not JSON"
+is "banner: the file is 0644 (it carries no secret)" "644" "$(stat -c %a "$ANNOUNCE")"
+is "banner: the cleared file is the header plus one line" "6" "$(wc -l <"$ANNOUNCE")"
+case "$ANNOUNCE" in
+  "$CASE"/*.yaml) ok "banner: the file sits beside config.yaml and ends .yaml" ;;
+  *) bad "banner: the file sits beside config.yaml and ends .yaml ($ANNOUNCE)" ;;
+esac
+cmp -s "$CONFIG" <(printf 'endpoints:\n') && ok "banner: config.yaml untouched" || bad "banner: config.yaml untouched"
+
+cf_component operational
+rc="$(pull_rc)"
+is "banner: operational keeps it cleared" "announcements: []" "$(announce_last)"
+
+cf_component degraded_performance
+cf_incidents kd9clyqk8rp5 "Increased HTTP Response Times"
+rc="$(pull_rc)"
+is "banner: degraded_performance exits 0" "0" "$rc"
+has "banner: degraded_performance is a warning (amber)" "$(cat "$ANNOUNCE")" "    type: warning"
+has "banner: the message names the incident and its link" "$(cat "$ANNOUNCE")" \
+  "message: 'Cloudflare CDN degraded: Increased HTTP Response Times https://www.cloudflarestatus.com/incidents/kd9clyqk8rp5'"
+has "banner: the timestamp is UTC RFC3339 seconds" "$(sed -n 's/^  - timestamp: \(.*\)$/\1/p' "$ANNOUNCE")" "Z"
+has "banner: the row is still green-shaped (the condition accepts it)" "$(row_block 'public edge')" "degraded_performance"
+cp "$ANNOUNCE" "$CASE/banner.first"
+rc="$(pull_rc)"
+is "banner: the second run exits 0" "0" "$rc"
+cmp -s "$ANNOUNCE" "$CASE/banner.first" && ok "banner: an unchanged banner is byte-identical (no reload churn, stable age)" \
+  || bad "banner: an unchanged banner is byte-identical"
+has "banner: the unchanged run says so" "$(cat "$CASE/stderr.log")" "the component reports degraded_performance"
+lacks "banner: no write happened on the unchanged run" "$(cat "$CASE/stderr.log")" "file written"
+
+cf_component partial_outage
+rc="$(pull_rc)"
+has "banner: partial_outage reddens the banner" "$(cat "$ANNOUNCE")" "    type: outage"
+has "banner: outage wording" "$(cat "$ANNOUNCE")" "message: 'Cloudflare CDN outage:"
+cf_component major_outage
+rc="$(pull_rc)"
+has "banner: major_outage is an outage too" "$(cat "$ANNOUNCE")" "    type: outage"
+
+cf_component degraded_performance
+cf_incidents abcd1234 "Someone else's incident" othercomponent
+rc="$(pull_rc)"
+has "banner: an incident about another component is not claimed" "$(cat "$ANNOUNCE")" \
+  "no open incident names the pinned component"
+lacks "banner: the foreign title never reaches the page" "$(cat "$ANNOUNCE")" "Someone else's incident"
+has "banner: the fallback still names our target" "$(cat "$ANNOUNCE")" "CDN/Cache reports degraded_performance"
+
+cf_incidents kd9clyqk8rp5 "Workers' <b>edge</b> \$HOME *degraded* [x](y)"
+rc="$(pull_rc)"
+if grep -q '\$' "$ANNOUNCE"; then bad "banner: no dollar sign reaches the file (Gatus expands env vars)"; else ok "banner: no dollar sign reaches the file (Gatus expands env vars)"; fi
+lacks "banner: the third party's quote never reaches the YAML scalar" "$(cat "$ANNOUNCE")" "Workers'"
+lacks "banner: no HTML from the third party" "$(cat "$ANNOUNCE")" "<b>"
+lacks "banner: no markdown emphasis from the third party" "$(cat "$ANNOUNCE")" "*degraded*"
+has "banner: the readable words survive the squeeze" "$(cat "$ANNOUNCE")" "Workers b edge /b HOME degraded x (y)"
+
+cf_component something_new
+rc="$(pull_rc)"
+is "banner: an unrecognised status clears rather than invents" "announcements: []" "$(announce_last)"
+has "banner: and says why" "$(cat "$CASE/stderr.log")" "unrecognised status something_new"
+
+cf_component degraded_performance
+cf_incidents kd9clyqk8rp5 "Increased HTTP Response Times"
+rc="$(pull_rc)"
+cf_garbage "$CF_INCIDENTS_URL"
+rc="$(pull_rc)"
+has "banner: an unreadable incident document still says degraded" "$(cat "$ANNOUNCE")" "    type: warning"
+has "banner: and points at the status page" "$(cat "$ANNOUNCE")" "https://www.cloudflarestatus.com/"
+cf_no_documents
+rc="$(pull_rc)"
+is "banner: a vanished status document clears the banner (no stale amber)" "announcements: []" "$(announce_last)"
+is "banner: and the pull still succeeds" "0" "$rc"
+
+cf_component_foreign degraded_performance
+rc="$(pull_rc)"
+is "banner: a document about another component clears the banner" "announcements: []" "$(announce_last)"
+has "banner: and names the identity failure" "$(cat "$CASE/stderr.log")" "about another component"
+
+# The grammar is the renderer's one contract: everything the puller would not
+# have written is refused by the REAL verify_announcements_text.
+cf_component degraded_performance
+cf_incidents kd9clyqk8rp5 "Increased HTTP Response Times"
+rc="$(pull_rc)"
+cp "$ANNOUNCE" "$CASE/banner-golden.yaml"
+announce_verdict() { # $1 = file -> 'accepted' or 'refused: <reason>'
+  python3 - "$1" "$WORK/module.py" <<'PY'
+import sys
+path, module_path = sys.argv[1], sys.argv[2]
+namespace = {"__name__": "puller"}
+with open(module_path, "r", encoding="utf-8") as handle:
+    exec(compile(handle.read(), module_path, "exec"), namespace)
+with open(path, "r", encoding="utf-8") as handle:
+    text = handle.read()
+try:
+    namespace["verify_announcements_text"](text)
+except namespace["FragmentError"] as exc:
+    print("refused: %s" % exc)
+else:
+    print("accepted")
+PY
+}
+announce_mutation_tooth() { # $1 label, $2 dst, $3 old, $4 new, $5 expected reason
+  python3 - "$CASE/banner-golden.yaml" "$2" "$3" "$4" <<'PY' || { bad "$1 (the mutation anchor is absent)"; return; }
+import sys
+src, dst, old, new = sys.argv[1:5]
+text = open(src, encoding="utf-8").read()
+if text.count(old) != 1:
+    raise SystemExit("mutation anchor occurs %d times: %r" % (text.count(old), old))
+with open(dst, "w", encoding="utf-8") as handle:
+    handle.write(text.replace(old, new, 1))
+PY
+  local verdict; verdict="$(announce_verdict "$2")"
+  case "$verdict" in
+    *"$5"*) ok "$1" ;;
+    *) bad "$1 (verdict: ${verdict:-<empty>})" ;;
+  esac
+}
+is "banner grammar: the real file is accepted" "accepted" "$(announce_verdict "$CASE/banner-golden.yaml")"
+announce_mutation_tooth "banner grammar: an 'information' type is refused" "$CASE/mut-type.yaml" \
+  "    type: warning" "    type: information" "is not one this puller writes"
+announce_mutation_tooth "banner grammar: a dollar is refused" "$CASE/mut-dollar.yaml" \
+  "Cloudflare CDN degraded" "Cloudflare \$CDN degraded" "must not carry"
+announce_mutation_tooth "banner grammar: an unquoted message is refused" "$CASE/mut-unquoted.yaml" \
+  "message: '" "message: " "must be single-quoted"
+announce_mutation_tooth "banner grammar: an extra key is refused" "$CASE/mut-extra.yaml" \
+  "    message: '" "    archived: false
+    message: '" "non-canonical shape"
+announce_mutation_tooth "banner grammar: a non-RFC3339 timestamp is refused" "$CASE/mut-stamp.yaml" \
+  "2026-" "2026/1" "not UTC RFC3339 seconds"
+announce_mutation_tooth "banner grammar: dropping the header is refused" "$CASE/mut-header.yaml" \
+  "# DISPATCH-MANAGED by terraform-piercloud-anchor." "# not the header" "does not start with the puller header"
+
+# Two writers, two files: a config.yaml that already owns 'announcements' is
+# left alone rather than deep-merged into a fight.
+new_case banner-own
+python3 "$HARNESS_DIR/fixtures.py" platform edge >"$CASE/platform.json"
+printf 'announcements: []\n' >>"$CONFIG"
+cf_component degraded_performance
+cf_incidents kd9clyqk8rp5 "Increased HTTP Response Times"
+rc="$(pull_rc)"
+is "banner: a config.yaml that owns announcements still pulls (rc)" "0" "$rc"
+[ ! -e "$ANNOUNCE" ] && ok "banner: and the puller writes no file of its own" || bad "banner: and the puller writes no file of its own"
+has "banner: the refusal is logged" "$(cat "$CASE/stderr.log")" "config.yaml declares its own"
+
+# The path is part of the contract: Gatus only reloads its config DIRECTORY.
+new_case banner-path
+printf 'GATUS_PULL_ANNOUNCE=%s/elsewhere/announcements.yaml\n' "$CASE" >>"$CASE/env"
+rc="$(pull_rc)"
+is "banner path: outside the config directory is refused (rc)" "2" "$rc"
+has "banner path: and says which rule" "$(cat "$CASE/stderr.log")" "must sit in Gatus's config directory"
+printf 'GATUS_PULL_ANNOUNCE=%s/.hidden.yaml\n' "$CASE" >>"$CASE/env"
+rc="$(pull_rc)"
+is "banner path: a hidden file is refused (rc)" "2" "$rc"
+printf 'GATUS_PULL_ANNOUNCE=%s/announcements.yaml\n' "$CASE" >>"$CASE/env"
+rc="$(pull_rc)"
+is "banner path: the canonical path is accepted again (rc)" "0" "$rc"
 
 # ---- CI wiring -------------------------------------------------------------
 has "CI runs this harness" "$(cat "$CI")" "tests/gatus-pull/run-test.sh"
