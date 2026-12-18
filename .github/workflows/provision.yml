@@ -228,6 +228,8 @@ jobs:
           REPO_SCOPE_TENANT_CUSTOMER_NUMBER: ${{ secrets.TENANT_CUSTOMER_NUMBER != '' }}
           REPO_SCOPE_ANCHOR_ROLE: ${{ vars.ANCHOR_ROLE != '' }}
           REPO_SCOPE_STATUS_PULLER: ${{ vars.STATUS_PULLER != '' }}
+          REPO_SCOPE_SLICE_BOUND: ${{ vars.SLICE_BOUND != '' }}
+          REPO_SCOPE_SLICE_TESTING: ${{ vars.SLICE_TESTING != '' }}
           REPO_SCOPE_ORIGIN_CA_CERT_PEM: ${{ vars.ORIGIN_CA_CERT_PEM != '' }}
           REPO_SCOPE_RECORDING_WITNESS_RENOTIFY_SECONDS: ${{ vars.RECORDING_WITNESS_RENOTIFY_SECONDS != '' }}
           REPO_SCOPE_RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS: ${{ vars.RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS != '' }}
@@ -1375,6 +1377,14 @@ jobs:
           # unset: it lives on the anchor's environment too, never at
           # repository level (the banner refuses a managed dispatch then).
           STATUS_PULLER: ${{ vars.STATUS_PULLER }}
+          # Which slice this anchor may say anything about (owner ruling
+          # 2026-12-18): SLICE_BOUND names the slice explicitly bound to it,
+          # SLICE_TESTING names an explicit "unbound, testing" exception whose
+          # rows are labelled "(testing, not bound)" and never page. Neither
+          # unset = the anchor reads no slice manifest and draws no tenant row.
+          # Both are the tenant alias the slice serves; one anchor declares one.
+          SLICE_BOUND: ${{ vars.SLICE_BOUND }}
+          SLICE_TESTING: ${{ vars.SLICE_TESTING }}
           # Unattended OS security updates (#51, docs/updaters.md): VARIABLES
           # (the anchor's environment on a managed run). OS_AUTO_UPDATES unset
           # = on, `off` = actively disabled; OS_AUTO_REBOOT_TIME = HH:MM UTC in

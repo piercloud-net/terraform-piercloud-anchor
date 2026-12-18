@@ -349,6 +349,11 @@ new_case() {
   {
     printf 'GATUS_PULL_ALIAS=pier\n'
     printf 'GATUS_PULL_ROLE=operator\n'
+    # The bound slice (owner ruling 2026-12-18): every case below is an anchor
+    # whose slice is explicitly bound to it unless it says otherwise, so the
+    # golden bytes and every red-rule case keep meaning what they meant. The
+    # scope cases at the end clear or move this line.
+    printf 'GATUS_PULL_BOUND_SLICE=pier\n'
     printf 'GATUS_PULL_TENANT_URL=file://%s/tenant.json\n' "$CASE"
     printf 'GATUS_PULL_PLATFORM_URL=file://%s/platform.json\n' "$CASE"
     printf 'GATUS_PULL_FRAGMENT=%s\n' "$FRAGMENT"
@@ -926,6 +931,9 @@ STUB_SYSTEMCTL
 chmod +x "${WORK}/sysbin/systemctl"
 install_env() {
   export STATUS_PULLER=on TENANT_USER=pier ANCHOR_ROLE=operator NTFY_TOPIC=pc-test NTFY_TOKEN=tk_supersecret
+  # The bound slice (owner ruling 2026-12-18): the seed draws the slice rows only
+  # for a slice this anchor declares, so the install case declares it.
+  export SLICE_BOUND=pier
   export GATUS_PULLER_SBIN="${WORK}/install/sbin/pull.sh"
   export GATUS_PULLER_ENV_FILE="${WORK}/install/etc/gatus-pull.env"
   export GATUS_PULLER_STATE_DIR="${WORK}/install/var"
@@ -950,6 +958,9 @@ is "install: service unit mode 0644" "644" "$(stat -c %a "${WORK}/install/system
 has "install: env carries the tenant manifest URL" "$(cat "${WORK}/install/etc/gatus-pull.env")" "meta-pier.piercloud.site/.well-known/pc-status.json"
 has "install: env carries the platform manifest URL" "$(cat "${WORK}/install/etc/gatus-pull.env")" "platform.piercloud.net/.well-known/pc-status.json"
 has "install: env carries the ntfy topic" "$(cat "${WORK}/install/etc/gatus-pull.env")" "NTFY_TOPIC=pc-test"
+has "install: env carries the bound slice" "$(cat "${WORK}/install/etc/gatus-pull.env")" "GATUS_PULL_BOUND_SLICE=pier"
+has "install: the testing exception is declared empty, with its issue linked" "$(cat "${WORK}/install/etc/gatus-pull.env")" "GATUS_PULL_TESTING_SLICE=''"
+has "install: the testing exception names the binding issue beside it" "$(cat "${WORK}/install/etc/gatus-pull.env")" "issues/311"
 has "install: seeded fragment carries the seeded rows" "$(cat "${WORK}/install/etc/gatus/tenant-endpoints.yaml")" "name: your piercloud"
 # (RT2, #291 r2 fold) The one tenant-controlled `.site` landing the SEED may
 # reach is the NAMED slice row: `your piercloud` at
@@ -1065,6 +1076,101 @@ mutation_tooth "pinned target: dropping the body identity condition is refused" 
 mutation_tooth "pinned target: grading an outage as green is refused" \
   "${WORK}/mut-status-widened.yaml" 'any(operational, under_maintenance)"' \
   'any(operational, under_maintenance, major_outage)"' "non-canonical condition"
+
+# ---- (h) the slice scope: bound, testing, or nothing ----------------------
+# The owner's ruling of 2026-12-18, on the nail: "theoretically the pier slice is
+# not bound to the pier anchor yet, so it does not auto-unlock and theoretically
+# should not show pier rows for the status, but we can make an exception for
+# testing". So the puller reads a slice's manifest ONLY for a slice explicitly
+# bound to it (GATUS_PULL_BOUND_SLICE) or named in the explicit unbound-testing
+# exception (GATUS_PULL_TESTING_SLICE); the exception's rows say so in their name
+# and never page; and everything the manifest draws is a ROW - nothing here
+# reaches an unlock or a trust decision, which the last group states as the code
+# fact it is.
+row_names() { grep '^  - name: ' "$FRAGMENT" | sed 's/^  - name: //'; }
+
+# bound: the bytes are the golden's, and no row carries the testing word
+new_case scope-bound
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+python3 "${HARNESS_DIR}/fixtures.py" platform valid >"$CASE/platform.json"
+set_topic
+seed_once
+rc="$(pull_rc)"
+is "scope bound: pull exits 0" "0" "$rc"
+lacks "scope bound: no row says testing, not bound" "$(cat "$FRAGMENT")" "(testing, not bound)"
+if cmp -s "$FRAGMENT" "$GOLDEN"; then ok "scope bound: the fragment is byte-for-byte the pre-ruling golden"; else bad "scope bound: a bound anchor's fragment moved"; fi
+
+# testing: the same document, every tenant-scoped row labelled, and no alert
+# stanza on any of them - an anchor draws a row for a slice it is not bound to,
+# and does not page for it.
+new_case scope-testing
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+python3 "${HARNESS_DIR}/fixtures.py" platform valid >"$CASE/platform.json"
+sed -i 's/^GATUS_PULL_BOUND_SLICE=pier$/GATUS_PULL_TESTING_SLICE=pier/' "$CASE/env"
+set_topic
+seed_once
+rc="$(pull_rc)"
+is "scope testing: pull exits 0" "0" "$rc"
+has "scope testing: the slice row says testing, not bound" "$(row_names)" "your piercloud (testing, not bound)"
+has "scope testing: the gate row says testing, not bound" "$(row_names)" "private (gate) (testing, not bound)"
+has "scope testing: the manifest's own row says testing, not bound" "$(row_names)" "blog (testing, not bound)"
+has "scope testing: the platform row is untouched" "$(row_names)" "platform"
+lacks "scope testing: the slice row carries no alert stanza" "$(awk '/  - name: your piercloud \(testing/,/^  - name: private/' "$FRAGMENT")" "alerts:"
+if grep -q '^  - name: your piercloud$' "$FRAGMENT"; then bad "scope testing: an unlabelled slice row survived"; else ok "scope testing: no row claims an unlabelled slice"; fi
+
+# nothing declared: no tenant fetch at all, and the dashboard is the platform's
+new_case scope-none
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+python3 "${HARNESS_DIR}/fixtures.py" platform valid >"$CASE/platform.json"
+sed -i '/^GATUS_PULL_BOUND_SLICE=pier$/d' "$CASE/env"
+set_topic
+seed_once
+rc="$(pull_rc)"
+is "scope none: pull exits 0" "0" "$rc"
+printf 'SCOPE-NONE stdout:%s\n' "$(cat "$CASE/stdout.log")"
+printf 'SCOPE-NONE stderr:%s\n' "$(cat "$CASE/stderr.log")"
+lacks "scope none: no slice row is drawn" "$(row_names)" "your piercloud"
+lacks "scope none: no site row is drawn" "$(row_names)" "blog"
+has "scope none: the platform row is still drawn" "$(row_names)" "platform"
+has "scope none: the run says why the tenant channel is off" "$(cat "$CASE/stderr.log" "$CASE/stdout.log")" "the tenant channel is off"
+lacks "scope none: no tenant failure was recorded" "$(cat "$CASE/stderr.log" "$CASE/stdout.log")" "tenant manifest failure"
+
+# a declaration that names another slice fails closed: nothing fetched, nothing
+# drawn, exit non-zero - a stale or mis-dispatched value must be loud.
+new_case scope-mismatch
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+python3 "${HARNESS_DIR}/fixtures.py" platform valid >"$CASE/platform.json"
+sed -i 's/^GATUS_PULL_BOUND_SLICE=pier$/GATUS_PULL_BOUND_SLICE=alice/' "$CASE/env"
+seed_once
+rc="$(pull_rc)"
+is "scope mismatch: pull exits 1" "1" "$rc"
+has "scope mismatch: the refusal names the alias it serves" "$(cat "$CASE/stderr.log" "$CASE/stdout.log")" "is not this anchor's alias"
+
+# both declarations naming different slices are a config error the puller
+# refuses at startup, not a guess about which one is meant.
+new_case scope-both
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+printf 'GATUS_PULL_TESTING_SLICE=alice\n' >>"$CASE/env"
+seed_once
+rc="$(pull_rc)"
+is "scope both: two different slices are refused" "2" "$rc"
+has "scope both: the refusal says one anchor declares one slice" "$(cat "$CASE/stderr.log" "$CASE/stdout.log")" "one anchor declares one slice"
+
+# a value that is not a plain alias is refused before any fetch: a typo never
+# becomes a request to a composed host.
+new_case scope-bad
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+sed -i 's/^GATUS_PULL_BOUND_SLICE=pier$/GATUS_PULL_BOUND_SLICE=Pier_01/' "$CASE/env"
+seed_once
+rc="$(pull_rc)"
+is "scope bad: an Alias_Shaped odd value is refused" "2" "$rc"
+has "scope bad: the refusal names the variable" "$(cat "$CASE/stderr.log" "$CASE/stdout.log")" "GATUS_PULL_BOUND_SLICE"
+
+# item 3 of the ruling, as a code fact rather than a promise: the puller's own
+# text can fetch, validate and render, and holds no word for a capability.
+for word in unseal clevis ed25519 private_key sign_payload enroll_passkey; do
+  if grep -q "$word" "${WORK}/pull.sh"; then bad "ruling item 3: the puller's text carries '$word'"; else ok "ruling item 3: the puller's text carries no '$word'"; fi
+done
 
 # ---- CI wiring -------------------------------------------------------------
 has "CI runs this harness" "$(cat "$CI")" "tests/gatus-pull/run-test.sh"

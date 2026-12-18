@@ -3054,6 +3054,16 @@ class Config:
     def __init__(self):
         self.alias = env("GATUS_PULL_ALIAS")
         self.role = env("GATUS_PULL_ROLE")
+        # Which slice this anchor may say anything about (owner ruling
+        # 2026-12-18): the slice EXPLICITLY bound to it, or a slice named in the
+        # explicit "unbound, testing" exception. Both are declarations on the
+        # anchor (a dispatched variable, docs/usage.md), never a guess: an anchor
+        # that names neither draws no tenant row at all. Each value is the
+        # TENANT ALIAS the slice serves, which is also what its manifest must
+        # carry in its tenant field - so a stale or mis-dispatched value fails
+        # closed and loud instead of drawing rows about a stranger.
+        self.bound_slice = env("GATUS_PULL_BOUND_SLICE")
+        self.testing_slice = env("GATUS_PULL_TESTING_SLICE")
         self.tenant_url = env("GATUS_PULL_TENANT_URL")
         self.platform_url = env("GATUS_PULL_PLATFORM_URL")
         self.fragment = env("GATUS_PULL_FRAGMENT")
@@ -3074,6 +3084,16 @@ class Config:
             return "GATUS_PULL_ALIAS is missing or not a valid alias"
         if self.role not in ("", "tenant", "operator"):
             return "GATUS_PULL_ROLE must be empty/tenant/operator"
+        for label, value in (("GATUS_PULL_BOUND_SLICE", self.bound_slice),
+                             ("GATUS_PULL_TESTING_SLICE", self.testing_slice)):
+            if value and not NAME_RE.match(value):
+                return "%s is not a plain tenant alias" % label
+        # One slice per anchor, and one answer per slice: a slice cannot be both
+        # the bound one and an unbound-testing exception, and an anchor naming two
+        # different slices would draw rows it cannot account for.
+        if self.bound_slice and self.testing_slice and self.bound_slice != self.testing_slice:
+            return ("GATUS_PULL_BOUND_SLICE and GATUS_PULL_TESTING_SLICE name different "
+                    "slices; one anchor declares one slice")
         if not self.tenant_url or not self.platform_url:
             return "both manifest URLs are required"
         if not self.fragment or not self.config or not self.state:
@@ -3519,8 +3539,29 @@ def render_row(name, group, url, alerting, alert_class=5):
     return "\n".join(out)
 
 
-def render_fragment(alias, role, alerting, platform_entries, tenant_entries):
+# The testing scope's word, appended to every row the anchor draws about a slice it
+# is NOT bound to (owner ruling 2026-12-18, relayed through the day-mode lane):
+# "rows from an exception entry are labelled (testing, not bound) in Gatus". It is
+# one string, composed once, so the row name, the fragment's grammar and the
+# external watch cannot spell it three ways.
+TESTING_SUFFIX = " (testing, not bound)"
+
+
+def scope_suffix(scope):
+    return TESTING_SUFFIX if scope == "testing" else ""
+
+
+def render_fragment(alias, role, alerting, platform_entries, tenant_entries, scope="bound"):
+    """The one fragment. scope is what this anchor may say about the slice:
+    bound (the ordinary case), testing (an explicit unbound-testing exception)
+    or none (no slice is declared to this anchor: no tenant row is drawn)."""
     rows = []
+    suffix = scope_suffix(scope)
+    # A row about a slice this anchor is not bound to never pages: a label is a
+    # display fact, a notification is an act, and the anchor has no authority
+    # over a slice no binding names (owner ruling 2026-12-18, item 3: the
+    # manifest only draws rows).
+    tenant_alerting = alerting and scope != "testing"
     platform_url = "https://platform.piercloud.net/healthz"
     host_rows = []
     edge_rows = []
@@ -3543,17 +3584,25 @@ def render_fragment(alias, role, alerting, platform_entries, tenant_entries):
     # `platform` still pages the operator for host-down.
     for entry in edge_rows:
         rows.append(render_row("public edge", "platform", entry["url"], False))
-    rows.append(render_row("your piercloud", alias,
-                           "https://meta-%s.piercloud.site/healthz" % alias, alerting))
-    rows.append(render_row("private (gate)", alias,
-                           "https://teleport.%s.piercloud.net/web/login" % alias, alerting))
+    if scope == "none":
+        # Nothing is declared to this anchor, so it draws nothing about a slice:
+        # not even the anchor-pinned rows, which would name a health and a gate
+        # URL this anchor has no reason to watch.
+        for entry in host_rows:
+            rows.append(render_row(entry["name"], "platform", entry["url"],
+                                   alerting and role == "operator"))
+        return FRAGMENT_HEADER + "endpoints:\n" + "\n".join(rows) + "\n"
+    rows.append(render_row("your piercloud" + suffix, alias,
+                           "https://meta-%s.piercloud.site/healthz" % alias, tenant_alerting))
+    rows.append(render_row("private (gate)" + suffix, alias,
+                           "https://teleport.%s.piercloud.net/web/login" % alias, tenant_alerting))
     # D13 `shared (gate)`: derived from the manifest's `type` field — one gate
     # row per class in use, never a declared entry. It disappears (with the D7
     # notice) when the last `type: shared` entry leaves.
     if any(not entry.get("disabled") and entry.get("type") == "shared"
            for entry in tenant_entries or []):
-        rows.append(render_row("shared (gate)", alias,
-                               "https://id.%s.piercloud.net/login" % alias, alerting))
+        rows.append(render_row("shared (gate)" + suffix, alias,
+                               "https://id.%s.piercloud.net/login" % alias, tenant_alerting))
     for entry in host_rows:
         rows.append(render_row(entry["name"], "platform", entry["url"],
                                alerting and role == "operator"))
@@ -3567,13 +3616,13 @@ def render_fragment(alias, role, alerting, platform_entries, tenant_entries):
             # only ever be red.
             continue
         # Public tenant rows are class 4 (D5): native ntfy, no resolve.
-        rows.append(render_row(entry["name"], alias, entry["url"],
-                               bool(entry.get("alerts")) and alerting, alert_class=4))
+        rows.append(render_row(entry["name"] + suffix, alias, entry["url"],
+                               bool(entry.get("alerts")) and tenant_alerting, alert_class=4))
     return FRAGMENT_HEADER + "endpoints:\n" + "\n".join(rows) + "\n"
 
 
-def render_seed(alias, role, alerting):
-    return render_fragment(alias, role, alerting, [], [])
+def render_seed(alias, role, alerting, scope="bound"):
+    return render_fragment(alias, role, alerting, [], [], scope)
 
 
 # ---------------------------------------------------------------------------
@@ -3947,10 +3996,37 @@ def _parse_manifest(raw, validator, cfg, resolver):
                              else {"resolver": resolver}))
 
 
+def slice_scope(cfg):
+    """What this anchor may say about its slice: bound, testing or none.
+
+    The owner ruling of 2026-12-18, item 1: the anchor reads a slice's manifest
+    ONLY for a slice explicitly bound to it, or named in the explicit
+    "unbound, testing" exception entry. Nothing about the slice reaches this
+    anchor otherwise, and an anchor that declares neither reads no tenant
+    manifest and draws no tenant row.
+
+    Item 3 is the other half of the same sentence: the manifest only DRAWS rows.
+    Nothing here - no row, no manifest field, no URL - reaches an unlock, a trust
+    decision or a key. This function decides how much the dashboard may SAY, and
+    it is the only place that decides it.
+    """
+    if cfg.bound_slice:
+        return "bound" if cfg.bound_slice == cfg.alias else "mismatch"
+    if cfg.testing_slice:
+        return "testing" if cfg.testing_slice == cfg.alias else "mismatch"
+    return "none"
+
+
 def pull_channels(cfg, resolver):
     state = load_state(cfg.state)
     outcome = {}
-    for channel, url in (("tenant", cfg.tenant_url), ("platform", cfg.platform_url)):
+    # The tenant channel exists only for a slice this anchor may speak about. An
+    # anchor that declares none states it once per run (the fragment then carries
+    # the platform rows alone) instead of reading a manifest it has no title to.
+    channels = [("platform", cfg.platform_url)]
+    if slice_scope(cfg) in ("bound", "testing"):
+        channels.insert(0, ("tenant", cfg.tenant_url))
+    for channel, url in channels:
         section = _channel_state(state, channel)
         previous = section.get("entries") if isinstance(section.get("entries"), list) else []
         etag = section.get("etag") or ""
@@ -3993,11 +4069,24 @@ def commit_channel_state(state, outcome):
 
 def run_pull(cfg):
     resolver = Resolver()
+    scope = slice_scope(cfg)
+    if scope == "mismatch":
+        # Fail closed, and say why: the anchor declares a slice that is not the
+        # alias it serves, so every row it could draw would be about a tenant it
+        # cannot account for. Nothing is rendered and nothing is fetched.
+        log("the declared slice (%s) is not this anchor's alias (%s) - refusing to pull"
+            % (cfg.bound_slice or cfg.testing_slice or "-", cfg.alias))
+        return 1
+    if scope == "none":
+        log("no slice is bound to this anchor (GATUS_PULL_BOUND_SLICE / "
+            "GATUS_PULL_TESTING_SLICE are both unset): the tenant channel is off and the "
+            "dashboard carries the platform rows alone")
     state, outcome = pull_channels(cfg, resolver)
+    tenant_entries = (outcome.get("tenant") or {}).get("entries") or []
     alerting = bool(cfg.ntfy_topic)
     candidate = render_fragment(
         cfg.alias, cfg.role, alerting,
-        outcome["platform"]["entries"], outcome["tenant"]["entries"],
+        outcome["platform"]["entries"], tenant_entries, scope,
     )
     try:
         parsed = verify_fragment_text(candidate)
@@ -4083,13 +4172,18 @@ def run_pull(cfg):
     # D13: the tenant-side row set = public entries only (shared/private entries
     # render no row) plus the derived `shared (gate)` row when present — the
     # notice below names exactly the rows that disappeared.
-    new_names = {entry["name"] for entry in outcome["tenant"]["entries"]
+    tenant_outcome = outcome.get("tenant") or {}
+    tenant_rows = tenant_outcome.get("entries") or []
+    new_names = {entry["name"] + scope_suffix(scope) for entry in tenant_rows
                  if not entry.get("disabled") and entry.get("type") == "public"}
     if any(not entry.get("disabled") and entry.get("type") == "shared"
-           for entry in outcome["tenant"]["entries"]):
-        new_names.add("shared (gate)")
+           for entry in tenant_rows):
+        new_names.add("shared (gate)" + scope_suffix(scope))
     removed = sorted(old_names - new_names)
-    if removed and outcome["tenant"]["fresh"]:
+    # Only a channel that was read this run can speak for a removal: an anchor
+    # with no slice declared renders no tenant row, and that is not the tenant
+    # having removed a site.
+    if removed and tenant_outcome.get("fresh"):
         notify(cfg, "gatus puller: tenant monitor rows removed",
                "removed by the tenant manifest: " + ", ".join(removed))
     state["last_tenant_names"] = sorted(new_names)
@@ -4101,7 +4195,7 @@ def run_pull(cfg):
 
 
 def run_seed(cfg):
-    candidate = render_seed(cfg.alias, cfg.role, bool(cfg.ntfy_topic))
+    candidate = render_seed(cfg.alias, cfg.role, bool(cfg.ntfy_topic), slice_scope(cfg))
     try:
         verify_fragment_text(candidate)
     except FragmentError as exc:
@@ -4231,6 +4325,18 @@ gatus_puller_install() { # render + install script, env file, seed fragment and 
     printf '%s\n' "# DO NOT EDIT BY HAND - re-rendered on every provision run. 0600, root-only."
     printf 'GATUS_PULL_ALIAS=%q\n' "$alias"
     printf 'GATUS_PULL_ROLE=%q\n' "${ANCHOR_ROLE:-}"
+    # Which slice this anchor may say anything about (owner ruling 2026-12-18).
+    # SLICE_BOUND names the slice explicitly bound to this anchor; the testing
+    # exception is a dispatch variable of its own, and its reason is the issue
+    # linked right above it — remove the line when the binding is re-implemented.
+    printf '%s\n' "# The slice explicitly bound to this anchor (its tenant alias). Unset = nothing is bound."
+    printf 'GATUS_PULL_BOUND_SLICE=%q\n' "${SLICE_BOUND:-}"
+    printf '%s\n' "# The explicit \"unbound, testing\" exception: a slice this anchor may watch"
+    printf '%s\n' "# while slice-anchor binding is still owed. Its rows are labelled"
+    printf '%s\n' "# \"(testing, not bound)\" in Gatus and never page. Tracked by"
+    printf '%s\n' "# https://github.com/piercloud-net/terraform-piercloud-anchor/issues/311"
+    printf '%s\n' "# (remove this line, not just the value, when the binding lands)."
+    printf 'GATUS_PULL_TESTING_SLICE=%q\n' "${SLICE_TESTING:-}"
     printf 'GATUS_PULL_TENANT_URL=%q\n' "https://meta-${alias}.piercloud.site/.well-known/pc-status.json"
     printf 'GATUS_PULL_PLATFORM_URL=%q\n' "https://platform.piercloud.net/.well-known/pc-status.json"
     printf 'GATUS_PULL_FRAGMENT=%q\n' "$GATUS_PULLER_FRAGMENT"
