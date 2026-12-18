@@ -3810,8 +3810,9 @@ def _safe_third_party_text(value, limit=MAX_ANNOUNCE_MESSAGE):
 
     Everything the banner carries from Cloudflare passes through here, because
     the message lands on every tenant's dashboard. It must not carry a quote
-    (the YAML scalar is single-quoted), a '$' (Gatus expands environment
-    variables in its config bytes before it parses them), a backslash, or the
+    (the YAML scalar is single-quoted), a dollar sign (Gatus expands
+    environment variables in its config bytes before it parses them), a
+    backslash, or the
     markdown/HTML punctuation that would let someone else's incident title
     change the page ('*' backtick '[' ']' '<' '>' '|'). '_' is kept on
     purpose: a status token must stay exact (degraded_performance), and an
@@ -3941,11 +3942,12 @@ def verify_announcements_text(text):
 
     Returns (kind, message, since), kind "" for the cleared shape. Everything
     the renderer would not have produced is refused, so a hand edit, a drifted
-    charset or a smuggled key cannot reach Gatus through this file. A '$'
-    anywhere is refused separately: Gatus expands environment variables in its
-    config bytes before parsing them."""
+    charset or a smuggled key cannot reach Gatus through this file. A dollar
+    sign anywhere is refused separately: Gatus expands environment variables in
+    its config bytes before parsing them."""
     if "$" in text:
-        raise FragmentError("the announcements file must not carry '$' (Gatus expands env vars in its config)")
+        raise FragmentError("the announcements file must not carry a dollar sign, which Gatus"
+                             " would expand as an environment variable")
     lines = text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
