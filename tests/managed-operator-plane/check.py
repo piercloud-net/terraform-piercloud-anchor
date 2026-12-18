@@ -203,7 +203,11 @@ GATED_NAMES = {
         "EXTRA_ALLOWED_SOURCE_IPS",
     ],
     "vars": [
-        "ANCHOR_ROLE", "STATUS_PULLER", "ORIGIN_CA_CERT_PEM",
+        # 2026-12-18 (slice scope): which slice an anchor may watch. Both are
+        # per-anchor facts (one anchor, one slice), so a repository-level copy
+        # makes the banner refuse the dispatch exactly like STATUS_PULLER.
+        "ANCHOR_ROLE", "STATUS_PULLER", "SLICE_BOUND", "SLICE_TESTING",
+        "ORIGIN_CA_CERT_PEM",
         "RECORDING_WITNESS_RENOTIFY_SECONDS", "RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS",
         "RECORDING_WITNESS_QUIET_SIGNATURE", "RECORDING_WITNESS_ACK_IDENTITIES",
         "RECORDING_WITNESS_COLD_START_SECONDS", "RECORDING_WITNESS_SWEEP_SECONDS",
@@ -257,7 +261,10 @@ PINNED_STEPS = [
     # tang set); the step body is unchanged, only its env table grew.
     # #299: the probe set gained RECORDING_WITNESS_PAUSED (the recorded witness
     # pause); again only the env table grew.
-    (SCOPE_STEP, "e2a2e7f89a129fe256bf359059b0bcd1897cd4714e576406a07ed2200f58439b"),
+    # 2026-12-18 (slice scope): the probe set gained SLICE_BOUND and
+    # SLICE_TESTING (which slice an anchor may watch, owner ruling 2026-12-18);
+    # again only the env table grew, the run body is unchanged.
+    (SCOPE_STEP, "3a788f44a4fcf1d88540717b80a92df65b7a33a96492a7e58286da63dfed964e"),
 ]
 # Managed alias = the validated tenant input: a managed run never reaches the
 # TENANT_USER read, so the form is allowed in any job.
