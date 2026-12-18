@@ -2700,6 +2700,11 @@ chmod 0600 "$TMP_CFG"
   printf '%s\n' "ui:"
   printf '%s\n' "  default-sort-by: group   # anchor / platform / <alias> groups (anchor-local rows here; platform/alias rows in the fragment)"
   printf '%s\n' ""
+  printf '%s\n' "# announcements: deliberately NOT here. The gatus puller owns its own"
+  printf '%s\n' "# config-dir file (/etc/gatus/announcements.yaml) so the Cloudflare"
+  printf '%s\n' "# severity can change between dispatches without a restart; this file"
+  printf '%s\n' "# keeps the rows. Two writers, two files."
+  printf '%s\n' ""
   printf '%s\n' "endpoints:"
   printf '%s\n' "  # The anchor through Caddy's :80 (proves the proxy path clevis"
   printf '%s\n' "  # traffic takes). Probes reach the host via the hostanchor mapping on \`docker run\` below;"
@@ -2838,6 +2843,13 @@ GATUS_PULLER_CONFIG_DIR="${GATUS_PULLER_CONFIG_DIR:-/etc/gatus}"
 # ProtectSystem=strict, so /run is read-only and flock could not create its
 # lock there; the state dir is already covered by ReadWritePaths.
 GATUS_PULLER_LOCK_FILE="${GATUS_PULLER_LOCK_FILE:-${GATUS_PULLER_STATE_DIR}/gatus-pull.lock}"
+
+gatus_puller_announce_path() { # the puller's banner file, beside Gatus's config
+  # A function, not a constant, so a caller that re-sources this span after
+  # changing GATUS_PULLER_CONFIG_DIR (the harness does) gets the right path and
+  # the dispatch env never pins a stale default.
+  printf '%s' "${GATUS_PULLER_ANNOUNCE:-${GATUS_PULLER_CONFIG_DIR:-/etc/gatus}/announcements.yaml}"
+}
 GATUS_PULLER_SERVICE="${GATUS_PULLER_SERVICE:-/etc/systemd/system/piercloud-gatus-pull.service}"
 GATUS_PULLER_TIMER="${GATUS_PULLER_TIMER:-/etc/systemd/system/piercloud-gatus-pull.timer}"
 
@@ -2985,9 +2997,13 @@ PUBLIC_EDGE_URL = ("https://www.cloudflarestatus.com/api/v2/components/%s.json"
                    % PUBLIC_EDGE_COMPONENT)
 # Row contract (design check section 7): `operational` is green and
 # `under_maintenance` on the GLOBAL CDN/Cache component is green (announced,
-# and the edge reroutes); `degraded_performance`, `partial_outage` and
-# `major_outage` are red. Cloudflare raises the global product component only
-# for an incident broad enough to affect the product, so PoP-level rerouting
+# and the edge reroutes); `degraded_performance` is the row's UP state since
+# the 2026-12-18 owner call ("yes C"): it is not an outage, so the row stays
+# green and the severity rides the page-wide announcement banner instead (see
+# the "announcements" section below); only `partial_outage` and
+# `major_outage` redden the row. Cloudflare raises the global product
+# component only for an incident broad enough to affect the product, so
+# PoP-level rerouting
 # does not page anyone — the tenant's own class-4 public-site rows are the
 # first-hand signal for their sites. 300 s because Statuspage is edited by
 # humans: faster polling only adds third-party load. Monitor-only on every
@@ -3003,8 +3019,63 @@ PUBLIC_EDGE_INTERVAL = "300s"
 PUBLIC_EDGE_CONDITIONS = (
     "[STATUS] == 200",
     "[BODY].component.id == %s" % PUBLIC_EDGE_COMPONENT,
-    "[BODY].component.status == any(operational, under_maintenance)",
+    "[BODY].component.status == any(operational, under_maintenance, degraded_performance)",
 )
+
+
+# ---------------------------------------------------------------------------
+# page-wide severity: the Cloudflare announcement file (owner call "yes C")
+# ---------------------------------------------------------------------------
+# Gatus has no non-binary endpoint state: up to and including the pinned
+# v5.38.0 (and the latest upstream release) a Result carries a boolean
+# `success` and an event is HEALTHY or UNHEALTHY (config/endpoint/event.go);
+# the UI's StatusBadge `degraded` style has no producer anywhere in the Go
+# code. The one severity surface Gatus DOES have is the page-wide
+# `announcements` banner (config/announcement: outage/warning/information/
+# operational/none, amber for warning and red for outage), so the Cloudflare
+# severity rides there: the puller owns ONE config-dir file of its own and
+# rewrites it from Cloudflare's public Statuspage. Gatus deep-merges every
+# *.yaml in the config DIRECTORY (config.LoadConfiguration -> deepmerge.YAML)
+# and reloads within ~30 s of any file in it changing
+# (listenToConfigurationFileChanges; skip-invalid-config-update is already set
+# in config.yaml), which the anchor already leans on for the endpoint fragment.
+#
+# Honest edges, named rather than assumed:
+#   - the banner is PAGE-WIDE, not a per-row colour. It is about the shared
+#     edge this anchor serves through, so every tenant of this anchor sees it;
+#   - the ROW stays the first-hand signal: with degraded_performance accepted
+#     as up, `public edge` reddens only on partial_outage / major_outage, and
+#     when the component document cannot be read AT ALL the row is red with
+#     Gatus's own error while this file is CLEARED - a stale amber banner is
+#     never left standing on a failure;
+#   - the message carries a third party's words (Cloudflare's incident title).
+#     Gatus renders a message as markdown through marked + DOMPurify
+#     (web/app/src/utils/markdown.js) and expands environment variables in the
+#     config bytes before parsing them, so the text is squeezed into a
+#     conservative charset first (see _safe_third_party_text).
+ANNOUNCE_HEADER = (
+    "# Gatus announcements - OWNED BY the piercloud gatus puller.",
+    "# RENDERED by terraform-piercloud-anchor scripts/010-provision.sh from",
+    "# Cloudflare's public Statuspage; the next pull overwrites it, so never",
+    "# hand-edit. Gatus reloads its config directory within about 30 s.",
+    "# DISPATCH-MANAGED by terraform-piercloud-anchor.",
+)
+PUBLIC_EDGE_STATUS_PAGE = "https://www.cloudflarestatus.com/"
+PUBLIC_EDGE_INCIDENTS_URL = PUBLIC_EDGE_STATUS_PAGE + "api/v2/incidents/unresolved.json"
+# Statuspage's closed status set, split by what this anchor does with it.
+PUBLIC_EDGE_GREEN = frozenset(("operational", "under_maintenance"))
+PUBLIC_EDGE_AMBER = frozenset(("degraded_performance",))
+PUBLIC_EDGE_RED = frozenset(("partial_outage", "major_outage"))
+ANNOUNCE_TYPES = frozenset(("outage", "warning"))
+MAX_ANNOUNCE_MESSAGE = 200
+_ANNOUNCE_CHARSET = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,;:!?()/@&%+=_-")
+ANNOUNCE_TEXT_RE = re.compile("[A-Za-z0-9 .,;:!?()/@&%%+=_-]{1,%d}\\Z" % MAX_ANNOUNCE_MESSAGE)
+ANNOUNCE_TIMESTAMP_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
+ANNOUNCE_INCIDENT_ID_RE = re.compile(r"[a-z0-9]{6,32}\Z")
+ANNOUNCE_LINE_TIMESTAMP = re.compile(r"^  - timestamp: (.*)\Z")
+ANNOUNCE_LINE_TYPE = re.compile(r"^    type: (.*)\Z")
+ANNOUNCE_LINE_MESSAGE = re.compile(r"^    message: (.*)\Z")
 
 
 class PullError(Exception):
@@ -3057,6 +3128,7 @@ class Config:
         self.tenant_url = env("GATUS_PULL_TENANT_URL")
         self.platform_url = env("GATUS_PULL_PLATFORM_URL")
         self.fragment = env("GATUS_PULL_FRAGMENT")
+        self.announce = env("GATUS_PULL_ANNOUNCE")
         self.config = env("GATUS_PULL_CONFIG")
         self.state = env("GATUS_PULL_STATE")
         self.status_url = env("GATUS_PULL_STATUS_URL", DEFAULT_STATUS_URL)
@@ -3082,6 +3154,21 @@ class Config:
             return "the fragment path must end .yaml/.yml (Gatus only loads those)"
         if os.path.basename(self.fragment).startswith("."):
             return "the fragment path must not be a hidden file"
+        # The banner file is the puller's SECOND owned file and it must be one
+        # Gatus actually reads: the same directory as GATUS_PULL_CONFIG (Gatus
+        # deep-merges every *.yaml in that directory and reloads on change),
+        # never the config itself and never the fragment.
+        if not self.announce:
+            return "GATUS_PULL_ANNOUNCE is required"
+        if not (self.announce.endswith(".yaml") or self.announce.endswith(".yml")):
+            return "the announcements path must end .yaml/.yml (Gatus only loads those)"
+        if os.path.basename(self.announce).startswith("."):
+            return "the announcements path must not be a hidden file"
+        if os.path.dirname(os.path.abspath(self.announce)) != os.path.dirname(os.path.abspath(self.config)):
+            return "the announcements path must sit in Gatus's config directory, beside GATUS_PULL_CONFIG"
+        if os.path.basename(self.announce) in (os.path.basename(self.config),
+                                              os.path.basename(self.fragment)):
+            return "the announcements path must not be the config or the fragment file"
         return ""
 
 
@@ -3716,6 +3803,237 @@ def config_static_keys(path):
 
 
 # ---------------------------------------------------------------------------
+# page-wide severity: the announcement file (reader, renderer, grammar, sync)
+# ---------------------------------------------------------------------------
+def _safe_third_party_text(value, limit=MAX_ANNOUNCE_MESSAGE):
+    """Flatten third-party text into the banner's charset.
+
+    Everything the banner carries from Cloudflare passes through here, because
+    the message lands on every tenant's dashboard. It must not carry a quote
+    (the YAML scalar is single-quoted), a '$' (Gatus expands environment
+    variables in its config bytes before it parses them), a backslash, or the
+    markdown/HTML punctuation that would let someone else's incident title
+    change the page ('*' backtick '[' ']' '<' '>' '|'). '_' is kept on
+    purpose: a status token must stay exact (degraded_performance), and an
+    intra-word underscore cannot open emphasis in CommonMark. Disallowed
+    characters become spaces, runs of whitespace collapse, the result is
+    capped."""
+    text = "".join(char if char in _ANNOUNCE_CHARSET else " " for char in str(value))
+    text = " ".join(text.split())
+    return text[:limit].strip()
+
+
+def _incident_url(incident_id):
+    """A link under the pinned status page, never anywhere else."""
+    return "%sincidents/%s" % (PUBLIC_EDGE_STATUS_PAGE, incident_id)
+
+
+def cloudflare_component():
+    """Read the pinned Statuspage document: (status, name, reason)."""
+    kind, body, _etag, reason = fetch(PUBLIC_EDGE_URL, None)
+    if kind != "ok":
+        return ("", "", "the Cloudflare component document could not be read (%s)" % (reason or kind))
+    try:
+        doc = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return ("", "", "the Cloudflare component document is not JSON")
+    component = doc.get("component") if isinstance(doc, dict) else None
+    if not isinstance(component, dict):
+        return ("", "", "the Cloudflare component document has no component object")
+    if component.get("id") != PUBLIC_EDGE_COMPONENT:
+        return ("", "", "the Cloudflare component document is about another component")
+    status = component.get("status")
+    if not isinstance(status, str) or not status:
+        return ("", "", "the Cloudflare component document has no status")
+    name = component.get("name")
+    return (status, name if isinstance(name, str) and name else "CDN/Cache", "")
+
+
+def cloudflare_incident():
+    """The open incident that names the pinned component: (title, url, reason)."""
+    kind, body, _etag, reason = fetch(PUBLIC_EDGE_INCIDENTS_URL, None)
+    if kind != "ok":
+        return ("", "", "the unresolved-incidents document could not be read (%s)" % (reason or kind))
+    try:
+        doc = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return ("", "", "the unresolved-incidents document is not JSON")
+    incidents = doc.get("incidents") if isinstance(doc, dict) else None
+    if not isinstance(incidents, list):
+        return ("", "", "the unresolved-incidents document has no incidents list")
+    for incident in incidents:
+        if not isinstance(incident, dict):
+            continue
+        components = incident.get("components")
+        if not isinstance(components, list):
+            continue
+        if not any(isinstance(entry, dict) and entry.get("id") == PUBLIC_EDGE_COMPONENT
+                   for entry in components):
+            continue
+        title, ident = incident.get("name"), incident.get("id")
+        if not isinstance(title, str) or not title.strip():
+            continue
+        if not isinstance(ident, str) or not ANNOUNCE_INCIDENT_ID_RE.match(ident):
+            continue
+        return (title, _incident_url(ident), "")
+    return ("", "", "no open incident names the pinned component")
+
+
+def _announcement_message(prefix, subject, tail):
+    """One banner line that always keeps the tail (the link)."""
+    head = prefix + ": "
+    budget = MAX_ANNOUNCE_MESSAGE - len(head) - len(tail) - 1
+    if budget < 24:
+        tail = ""
+        budget = MAX_ANNOUNCE_MESSAGE - len(head)
+    subject = _safe_third_party_text(subject, max(24, budget))
+    return head + subject if not tail else head + subject + " " + tail
+
+
+def desired_announcement():
+    """What the banner should say right now: (kind, message, note).
+
+    kind is "" when the banner is cleared, and note is always a log line. Only
+    an explicitly reported status writes a banner: an unreadable, malformed or
+    unrecognised document CLEARS it - the row reads the same document and
+    carries the red with Gatus's own error - so a stale claim is never left on
+    the page."""
+    status, name, reason = cloudflare_component()
+    if reason:
+        return ("", "", reason)
+    if status in PUBLIC_EDGE_GREEN:
+        return ("", "", "the component reports %s" % status)
+    if status in PUBLIC_EDGE_AMBER:
+        kind, prefix = "warning", "Cloudflare CDN degraded"
+    elif status in PUBLIC_EDGE_RED:
+        kind, prefix = "outage", "Cloudflare CDN outage"
+    else:
+        return ("", "", "the component reports an unrecognised status %s" % clip(status, 40))
+    title, url, why = cloudflare_incident()
+    if title:
+        return (kind, _announcement_message(prefix, title, url),
+                "the component reports %s, incident %s" % (status, url))
+    return (kind, _announcement_message(prefix, "%s reports %s; %s" % (name, status, why),
+                                        PUBLIC_EDGE_STATUS_PAGE),
+            "the component reports %s (%s)" % (status, why))
+
+
+def announce_hash(kind, message):
+    return "sha256:" + hashlib.sha256(("%s\n%s" % (kind, message)).encode("utf-8")).hexdigest()
+
+
+def render_announcements(kind, message, since):
+    """The ONE shape the puller writes: five header lines, then cleared or one
+    item Gatus accepts (timestamp RFC3339 UTC, a known type, a message)."""
+    lines = list(ANNOUNCE_HEADER)
+    if not kind:
+        lines.append("announcements: []")
+    else:
+        lines.append("announcements:")
+        lines.append("  - timestamp: %s" % since)
+        lines.append("    type: %s" % kind)
+        lines.append("    message: '%s'" % message.replace("'", "''"))
+    return "\n".join(lines) + "\n"
+
+
+def verify_announcements_text(text):
+    """The banner file's strict grammar, and the renderer's one contract.
+
+    Returns (kind, message, since), kind "" for the cleared shape. Everything
+    the renderer would not have produced is refused, so a hand edit, a drifted
+    charset or a smuggled key cannot reach Gatus through this file. A '$'
+    anywhere is refused separately: Gatus expands environment variables in its
+    config bytes before parsing them."""
+    if "$" in text:
+        raise FragmentError("the announcements file must not carry '$' (Gatus expands env vars in its config)")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    header = list(ANNOUNCE_HEADER)
+    if lines[:len(header)] != header:
+        raise FragmentError("the announcements file does not start with the puller header")
+    rest = lines[len(header):]
+    if rest == ["announcements: []"]:
+        kind, message, since = "", "", ""
+    elif len(rest) == 4 and rest[0] == "announcements:":
+        match_t = ANNOUNCE_LINE_TIMESTAMP.match(rest[1])
+        match_y = ANNOUNCE_LINE_TYPE.match(rest[2])
+        match_m = ANNOUNCE_LINE_MESSAGE.match(rest[3])
+        if not (match_t and match_y and match_m):
+            raise FragmentError("the announcements file has a non-canonical field line")
+        since, kind = match_t.group(1), match_y.group(1)
+        quoted = match_m.group(1)
+        if len(quoted) < 2 or quoted[0] != "'" or quoted[-1] != "'":
+            raise FragmentError("the announcement message must be single-quoted")
+        message = quoted[1:-1]
+        if "'" in message:
+            raise FragmentError("the announcement message must not carry a quote")
+        if kind not in ANNOUNCE_TYPES:
+            raise FragmentError("announcement type %s is not one this puller writes" % clip(kind, 24))
+        if not ANNOUNCE_TIMESTAMP_RE.match(since):
+            raise FragmentError("the announcement timestamp is not UTC RFC3339 seconds")
+        if not ANNOUNCE_TEXT_RE.match(message):
+            raise FragmentError("the announcement message is outside the canonical charset")
+    else:
+        raise FragmentError("the announcements file has a non-canonical shape (%d line(s))" % len(rest))
+    if text != render_announcements(kind, message, since):
+        raise FragmentError("re-rendering does not reproduce the announcements file")
+    return (kind, message, since)
+
+
+def config_declares_announcements(path):
+    """Whether the dispatch-managed config.yaml already owns 'announcements'."""
+    text = read_text(path)
+    if not text:
+        return False
+    for line in text.splitlines():
+        if re.match(r"^announcements:", line):
+            return True
+    return False
+
+
+def sync_announcements(cfg):
+    """Keep the banner file in step with Cloudflare's own report.
+
+    The timestamp is the moment THIS anchor first observed the current
+    announcement (kept in state), not a wall clock per run: the bytes stay
+    stable across runs, so an unchanged banner costs no config reload, and the
+    age shown on the page is honest."""
+    if config_declares_announcements(cfg.config):
+        log("announcements: config.yaml declares its own - the puller will not write one")
+        return 0
+    state = load_state(cfg.state)
+    kind, message, note = desired_announcement()
+    if kind:
+        want = announce_hash(kind, message)
+        if state.get("announce_hash") != want:
+            state["announce_hash"] = want
+            state["announce_kind"] = kind
+            state["announce_since"] = utc_stamp()
+        since = state.get("announce_since") or utc_stamp()
+        log("announcements: banner %s - %s" % (kind, note))
+    else:
+        state.pop("announce_hash", None)
+        state.pop("announce_kind", None)
+        state.pop("announce_since", None)
+        since = ""
+        log("announcements: cleared - %s" % note)
+    candidate = render_announcements(kind, message, since)
+    try:
+        verify_announcements_text(candidate)
+    except FragmentError as exc:
+        raise PullError("rendered announcements do not parse: %s" % exc)
+    if read_text(cfg.announce) != candidate:
+        try:
+            write_atomic(cfg.announce, candidate)
+        except OSError as exc:
+            raise PullError("cannot write %s: %s" % (cfg.announce, exc))
+        log("announcements: file written (%s)" % (kind or "cleared"))
+    save_state(cfg.state, state)
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # atomic write + state
 # ---------------------------------------------------------------------------
 def write_atomic(path, text, mode=0o644):
@@ -3993,6 +4311,14 @@ def commit_channel_state(state, outcome):
 
 def run_pull(cfg):
     resolver = Resolver()
+    # The banner is an ADDITION to the page, never a precondition for the
+    # rows: a Cloudflare or a filesystem problem here is logged and the
+    # fragment pull below runs regardless (its own channels carry their own
+    # failure accounting).
+    try:
+        sync_announcements(cfg)
+    except PullError as exc:
+        log("announcements: not updated: %s" % exc)
     state, outcome = pull_channels(cfg, resolver)
     alerting = bool(cfg.ntfy_topic)
     candidate = render_fragment(
@@ -4125,6 +4451,8 @@ def run_state(cfg):
         % (tenant.get("last_success") or "never", platform.get("last_success") or "never",
            "yes" if tenant.get("etag") else "no", "yes" if platform.get("etag") else "no",
            state.get("rendered_hash") or "none"))
+    log("announcements: %s; since=%s"
+        % (state.get("announce_kind") or "cleared", state.get("announce_since") or "never"))
     return 0
 
 
@@ -4234,6 +4562,7 @@ gatus_puller_install() { # render + install script, env file, seed fragment and 
     printf 'GATUS_PULL_TENANT_URL=%q\n' "https://meta-${alias}.piercloud.site/.well-known/pc-status.json"
     printf 'GATUS_PULL_PLATFORM_URL=%q\n' "https://platform.piercloud.net/.well-known/pc-status.json"
     printf 'GATUS_PULL_FRAGMENT=%q\n' "$GATUS_PULLER_FRAGMENT"
+    printf 'GATUS_PULL_ANNOUNCE=%q\n' "$(gatus_puller_announce_path)"
     printf 'GATUS_PULL_CONFIG=%q\n' "$GATUS_CONFIG"
     printf 'GATUS_PULL_STATE=%q\n' "$GATUS_PULLER_STATE_FILE"
     if [ -n "${NTFY_TOPIC:-}" ]; then printf 'NTFY_TOPIC=%q\n' "$NTFY_TOPIC"; fi
@@ -4275,7 +4604,8 @@ gatus_puller_run_once() { # one synchronous run after Gatus is proven; flush the
 
 gatus_puller_disable() { # remove the puller artifacts + the puller-owned fragment
   if [ ! -e "$GATUS_PULLER_SERVICE" ] && [ ! -e "$GATUS_PULLER_TIMER" ] && [ ! -e "$GATUS_PULLER_SBIN" ] \
-    && [ ! -e "$GATUS_PULLER_ENV_FILE" ] && [ ! -e "$GATUS_PULLER_FRAGMENT" ]; then
+    && [ ! -e "$GATUS_PULLER_ENV_FILE" ] && [ ! -e "$GATUS_PULLER_FRAGMENT" ] \
+    && [ ! -e "$(gatus_puller_announce_path)" ]; then
     return 0
   fi
   log "STATUS_PULLER off - removing the puller artifacts and the fragment (the legacy config render owns the rows again)"
@@ -4285,7 +4615,7 @@ gatus_puller_disable() { # remove the puller artifacts + the puller-owned fragme
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
   rm -f "$GATUS_PULLER_SERVICE" "$GATUS_PULLER_TIMER" "$GATUS_PULLER_SBIN" "$GATUS_PULLER_ENV_FILE" \
-    "$GATUS_PULLER_FRAGMENT" "$GATUS_PULLER_FRAGMENT.last-good"
+    "$GATUS_PULLER_FRAGMENT" "$GATUS_PULLER_FRAGMENT.last-good" "$(gatus_puller_announce_path)"
   log "gatus puller state kept at ${GATUS_PULLER_STATE_FILE} (evidence; remove by hand to reset)"
 }
 # --- END GATUS PULLER ---
