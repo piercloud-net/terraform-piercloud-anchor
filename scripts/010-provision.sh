@@ -1388,7 +1388,7 @@ OS_UPD_REPORT_EOF
 }
 
 os_updates_gatus_item() { # $1 token -> one external-endpoints item (alerts when a push channel exists)
-  printf '%s\n' "  - name: os-security-updates" "    group: anchor" "    token: \"${1}\"" "    heartbeat:" "      interval: 26h  # nightly push after apt-daily-upgrade; a miss records a failure"
+  printf '%s\n' "  - name: \"os-security-updates\"" "    group: anchor" "    token: \"${1}\"" "    heartbeat:" "      interval: 26h  # nightly push after apt-daily-upgrade; a miss records a failure"
   if [ -n "${NTFY_TOPIC:-}" ]; then
     # provider-override is the per-alert override (TwiN/gatus v5.36.0
     # alerting/alert/alert.go `provider-override`; ntfy GetConfig merges its priority).
@@ -1568,8 +1568,21 @@ img_gatus_key() { # $1 = row name -> the Gatus endpoint key (group anchor; Gatus
   printf 'anchor_%s' "$s"
 }
 
+gatus_name_scalar() { # $1 = row name -> a YAML DOUBLE-QUOTED scalar, the only way a name may reach config.yaml
+  # Unquoted is not safe and never was: a colon-space is invalid inside a plain
+  # scalar and " #" starts a comment, so a name alone could make the whole
+  # /etc/gatus/config.yaml unparseable and Gatus would refuse to start
+  # (measured 2026-12-18: one colon in a row name answered 502 on the public
+  # API, run 50375161557). Every name below goes through here.
+  local s
+  s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '"%s"' "$s"
+}
+
 img_gatus_item() { # $1 = row name, $2 = push token -> one complete external-endpoints item (rendered by the shared span in the Gatus render)
-  printf '%s\n' "  - name: $1" "    group: anchor" "    token: \"$2\"" "    heartbeat:" \
+  printf '%s\n' "  - name: $(gatus_name_scalar "$1")" "    group: anchor" "    token: \"$2\"" "    heartbeat:" \
     "      interval: 24h  # the updater pushes every ~6 h; no push for 24 h records a failure (stale = down)"
   if [ -n "${NTFY_TOPIC:-}" ]; then
     printf '%s\n' "    alerts:" "      - type: ntfy" "        failure-threshold: 1" "        send-on-resolved: false" \
@@ -2320,7 +2333,7 @@ img_updater_disable() { # IMG_AUTO_UPDATES=off: remove the updater + the current
 # RECORDING_WITNESS_PAUSED=1 (a non-secret variable on the anchor's
 # environment) keeps the configured witness installed with its timer disabled
 # and stopped: no runs, no pages. The pause is never silent: a status row
-# "recording witness: paused (un-runnable, #296)" (group anchor, no heartbeat,
+# "recording witness paused (un-runnable - see issue 296)" (group anchor, no heartbeat,
 # no alert) carries one red result that says why: since 2026-12-18 the witness
 # cannot complete a run at all (DeltaTooLong: ListObjectsV2 audit/ range
 # exceeded 1000 pages - the repair sweep's range listing hits the same cap), so
@@ -2329,7 +2342,7 @@ img_updater_disable() { # IMG_AUTO_UPDATES=off: remove the updater + the current
 # take until the listing goes by day. Deleting the variable and re-applying
 # resumes the witness (install + acceptance, the normal path) and the row goes.
 RECORDING_WITNESS_PAUSED_TOKEN_FILE="${RECORDING_WITNESS_PAUSED_TOKEN_FILE:-/etc/pc/recording-witness-paused.token}"
-RECORDING_WITNESS_PAUSED_ROW="recording witness: paused (un-runnable, #296)"
+RECORDING_WITNESS_PAUSED_ROW="recording witness paused (un-runnable - see issue 296)"
 
 recording_witness_paused() { # 0 = paused, 1 = not paused; any other value refuses
   case "${RECORDING_WITNESS_PAUSED:-}" in
@@ -2359,7 +2372,12 @@ recording_witness_paused_item_add() { # paused + witness configured: a push toke
   # review F3): a run that dies later must not leave a "paused" row beside a
   # timer that still runs. The witness section re-checks and pushes the row.
   recording_witness_paused_timer_off
-  gatus_ext_items+=("$(printf '%s\n' "  - name: ${RECORDING_WITNESS_PAUSED_ROW}" "    group: anchor" "    token: \"${token}\"")")
+  # The name is QUOTED in the YAML on purpose: an unquoted scalar carrying a
+  # colon-space is invalid YAML and a " #" starts a comment, and either one makes
+  # Gatus refuse the whole config on restart (run 50375161557, 2026-12-18: the
+  # page fell to 502). The row's name also avoids both characters outright, so a
+  # reader of the rendered file sees the same string the page shows.
+  gatus_ext_items+=("$(printf '%s\n' "  - name: \"${RECORDING_WITNESS_PAUSED_ROW}\"" "    group: anchor" "    token: \"${token}\"")")
 }
 
 recording_witness_paused_timer_off() { # disable + stop the witness timer, verified (no unit yet = nothing to stop)
@@ -2376,9 +2394,9 @@ recording_witness_paused_report() { # one red result on the paused row (the row 
   key="$(img_gatus_key "$RECORDING_WITNESS_PAUSED_ROW")"
   tok="$(cat "$RECORDING_WITNESS_PAUSED_TOKEN_FILE" 2>/dev/null || true)"
   [ -n "$tok" ] || return 1
-  # error text, URI-encoded: "paused by RECORDING_WITNESS_PAUSED=1 (#299): it cannot run until its listing goes by day (#296) - recordings are not being checked"
+  # error text, URI-encoded: "paused by RECORDING_WITNESS_PAUSED=1 (#299): the witness cannot run until its listing goes by day (#296) - recordings are not being checked"
   curl -fsS --max-time 15 -X POST -K - -o /dev/null \
-    "http://127.0.0.1:${GATUS_PORT}/api/v1/endpoints/${key}/external?success=false&error=paused%20by%20RECORDING_WITNESS_PAUSED%3D1%20%28%23299%29%3A%20it%20cannot%20run%20until%20its%20listing%20goes%20by%20day%20%28%23296%29%20-%20recordings%20are%20not%20being%20checked" <<WP_AUTH_EOF
+    "http://127.0.0.1:${GATUS_PORT}/api/v1/endpoints/${key}/external?success=false&error=paused%20by%20RECORDING_WITNESS_PAUSED%3D1%20%28%23299%29%3A%20the%20witness%20cannot%20run%20until%20its%20listing%20goes%20by%20day%20%28%23296%29%20-%20recordings%20are%20not%20being%20checked" <<WP_AUTH_EOF
 header = "Authorization: Bearer ${tok}"
 WP_AUTH_EOF
 }
@@ -2534,7 +2552,9 @@ alert_intent() { # $1 = endpoint name (one call per appended alert stanza)
 declare -p gatus_ext_items >/dev/null 2>&1 || gatus_ext_items=()
 GATUS_EXT_YAML=""
 for _ext_item in "${gatus_ext_items[@]}"; do
-  _ext_name="$(printf '%s\n' "$_ext_item" | sed -n '1s/^  - name: //p')"
+  # Names render quoted (gatus_name_scalar); strip the quotes back off for the
+  # alert-intent ledger, which compares names, not YAML.
+  _ext_name="$(printf '%s\n' "$_ext_item" | sed -n '1s/^  - name: //p' | sed -e 's/^"//' -e 's/"$//')"
   [ -n "$_ext_name" ] || die "Gatus external item does not start with '  - name: ' - refusing to render"
   if printf '%s\n' "$_ext_item" | grep -qx '    alerts:'; then alert_intent "$_ext_name"; fi
   printf -v GATUS_EXT_YAML '%s%s\n' "$GATUS_EXT_YAML" "$_ext_item"
@@ -2582,7 +2602,7 @@ BUILTIN_NAMES="platform"
 # durable name is created S1-era on the control plane; tenant pages show it
 # monitor-only (it tells "platform problem" from "my problem"), the operator
 # anchor alerts.
-ENDPOINTS_YAML="${ENDPOINTS_YAML}  - name: platform
+ENDPOINTS_YAML="${ENDPOINTS_YAML}  - name: \"platform\"
     url: https://platform.piercloud.net/healthz
     interval: 60s
     conditions:
@@ -2613,7 +2633,7 @@ if [ -n "${GATUS_ENDPOINTS:-}" ]; then
     case "$url" in http://*|https://*) ;; *) die "bad GATUS_ENDPOINTS pair (v1 supports http(s) URLs only): $pair";; esac
     name_lc="$(printf '%s' "$name" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
     case " ${BUILTIN_NAMES} " in *" ${name_lc} "*) die "GATUS_ENDPOINTS pair name '${name}' collides with a built-in endpoint (${BUILTIN_NAMES// /, }) — pick another name";; esac
-    ENDPOINTS_YAML="${ENDPOINTS_YAML}  - name: ${name}
+    ENDPOINTS_YAML="${ENDPOINTS_YAML}  - name: \"${name}\"
     url: ${url}
     interval: 60s
     conditions:
@@ -2722,7 +2742,7 @@ chmod 0600 "$TMP_CFG"
   printf '%s\n' "  # legacy shape keeps its ungrouped platform/pair rows); the fragment"
   printf '%s\n' "  # rows use \`platform\` / \`<alias>\`. Group is part of the endpoint key ->"
   printf '%s\n' "  # both rows' stored history restarts on the next dispatch (both shapes)."
-  printf '%s\n' "  - name: tang (via Caddy)"
+  printf '%s\n' "  - name: \"tang (via Caddy)\""
   printf '%s\n' "    group: anchor"
   printf '%s\n' "    url: http://hostanchor/adv"
   printf '%s\n' "    interval: 60s"
@@ -2737,7 +2757,7 @@ chmod 0600 "$TMP_CFG"
     printf '%s\n' "  # wildcard route this name): proves edge ->"
     printf '%s\n' "  # origin TLS and warns while the cert is still fresh (stale-cert"
     printf '%s\n' "  # failure is dashboard-only — tang answers plain HTTP on its own port)."
-    printf '%s\n' "  - name: dashboard TLS (via edge)"
+    printf '%s\n' "  - name: \"dashboard TLS (via edge)\""
     printf '%s\n' "    group: anchor"
     printf '%s\n' "    url: https://${STATUS_HOST}"
     printf '%s\n' "    interval: 300s"
@@ -2770,7 +2790,7 @@ ALERTS_RENDERED="$(grep -c "^    alerts:$" "$TMP_CFG" || true)"
   || die "Gatus render assertion failed: ${ALERTS_RENDERED} alerts stanza(s) rendered, expected ${ALERTS_EXPECTED} — refusing to install"
 while IFS= read -r _alert_ep; do
   [ -n "$_alert_ep" ] || continue
-  awk -v want="  - name: ${_alert_ep}" '
+  awk -v want="  - name: \"${_alert_ep}\"" '
     $0 == want { inb = 1; next }
     inb && /^  - name: / { inb = 0 }
     inb && $0 == "    alerts:" { found = 1 }

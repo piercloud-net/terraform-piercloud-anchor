@@ -8724,7 +8724,7 @@ pause_case() { # $1 = RECORDING_WITNESS_PAUSED, $2 = what is-enabled answers; ru
 }
 pause_rc=0; pause_case 1 disabled || pause_rc=$?
 is "pause: a paused run completes" "0" "$pause_rc"
-has "pause: the row is rendered" "$(cat "${PAUSE_DIR}/items")" "  - name: recording witness: paused (un-runnable, #296)"
+has "pause: the row is rendered" "$(cat "${PAUSE_DIR}/items")" '  - name: "recording witness paused (un-runnable - see issue 296)"'
 has "pause: the row sits in group anchor" "$(cat "${PAUSE_DIR}/items")" "    group: anchor"
 lacks "pause: the row has no heartbeat (nothing pushes it again)" "$(cat "${PAUSE_DIR}/items")" "heartbeat"
 lacks "pause: the row has no alert (the pause pages nobody)" "$(cat "${PAUSE_DIR}/items")" "alerts"
@@ -8734,7 +8734,7 @@ has "pause: the timer is disabled and stopped" "$(cat "${PAUSE_DIR}/log")" "syst
 is "pause: the timer is stopped twice (before the render, after the install)" "2" "$(grep -c 'systemctl disable --now pc-recording-witness.timer' "${PAUSE_DIR}/log")"
 has "pause: the early stop is in the row step (before the Gatus render and the puller)" "$(sed -n '/^recording_witness_paused_item_add() {/,/^}/p' "$PROVISION")" "recording_witness_paused_timer_off"
 lacks "pause: no acceptance run starts the service" "$(cat "${PAUSE_DIR}/log")" "systemctl start"
-has "pause: the red result goes to the paused row" "$(cat "${PAUSE_DIR}/log")" "/api/v1/endpoints/anchor_recording-witness-paused/external?success=false&error=paused%20by%20RECORDING_WITNESS_PAUSED%3D1"
+has "pause: the red result goes to the paused row" "$(cat "${PAUSE_DIR}/log")" "/api/v1/endpoints/anchor_recording-witness-paused-(un-runnable---see-issue-296)/external?success=false&error=paused%20by%20RECORDING_WITNESS_PAUSED%3D1"
 has "pause: the push authenticates on stdin, not argv" "$(cat "${PAUSE_DIR}/log")" 'header = "Authorization: Bearer <64hex>"'
 lacks "pause: the token never reaches curl's argv" "$(grep '^curl ' "${PAUSE_DIR}/log")" "$(cat "${PAUSE_DIR}/etc/recording-witness-paused.token")"
 has "pause: the run log says how to resume" "$(cat "${PAUSE_DIR}/out")" "Delete the variable and re-apply to resume"
@@ -8747,6 +8747,27 @@ has "pause: the refusal names the variable" "$(cat "${PAUSE_DIR}/out")" "bad REC
 pause_rc=0; pause_case "" disabled || pause_rc=$?
 is "pause: unpaused completes" "0" "$pause_rc"
 is "pause: unpaused renders no row" "" "$(cat "${PAUSE_DIR}/items")"
+# A row name is free text an author will edit, so it must not be able to break
+# the file it lands in: a colon-space is invalid inside a YAML plain scalar and
+# " #" starts a comment. On 2026-12-18 one colon in a row name made
+# /etc/gatus/config.yaml unparseable and the public API answered 502 (run
+# 50375161557). The renderer therefore quotes every name it emits, and this case
+# uses a name carrying both offenders.
+sed -n '/^gatus_name_scalar() {/,/^}/p' "$PROVISION" >"${WORK}/name.src"
+sed -n '/^img_gatus_item() {/,/^}/p' "$PROVISION" >>"${WORK}/name.src"
+(
+  # shellcheck disable=SC1091
+  source "${WORK}/name.src"
+  NTFY_TOPIC=""
+  { printf 'endpoints:\n'; img_gatus_item 'retention: keep #1 (dup, 2)' tok-sentinel; } >"${WORK}/name.yaml"
+)
+has "render: a name with a colon and a hash is emitted quoted" "$(cat "${WORK}/name.yaml")" '  - name: "retention: keep #1 (dup, 2)"'
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
+  is "render: the quoted name parses back to exactly itself" 'retention: keep #1 (dup, 2)' \
+    "$(python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["endpoints"][0]["name"])' "${WORK}/name.yaml")"
+else
+  ok "render: the quoted name parses back to exactly itself (skipped: python3+yaml absent)"
+fi
 [ ! -e "${PAUSE_DIR}/etc/recording-witness-paused.token" ] && ok "pause: unpaused removes the push token" || bad "pause: unpaused removes the push token"
 lacks "pause: unpaused touches no timer" "$(cat "${PAUSE_DIR}/log")" "pc-recording-witness.timer"
 witness_on_branch="$(awk '/^case "\$\(recording_witness_state\)" in$/ { f = 1 } f && /^  partial\)$/ { exit } f { print }' "$PROVISION")"
