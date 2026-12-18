@@ -1449,9 +1449,9 @@ jobs:
           RECORDING_WITNESS_COLD_START_SECONDS: ${{ vars.RECORDING_WITNESS_COLD_START_SECONDS }}
           RECORDING_WITNESS_SWEEP_SECONDS: ${{ vars.RECORDING_WITNESS_SWEEP_SECONDS }}
           # The recorded pause (#299): 1 = the witness stays installed with its
-          # timer disabled and a visible "recording witness: paused
-          # (un-runnable, #296)" row that says why; unset = it runs. Deleting
-          # the variable and re-applying resumes it.
+          # timer disabled and a visible "recording witness paused
+          # (un-runnable - see issue 296)" row that says why; unset = it runs.
+          # Deleting the variable and re-applying resumes it.
           RECORDING_WITNESS_PAUSED: ${{ vars.RECORDING_WITNESS_PAUSED }}
           THUMBPRINT_FILE: thumbprint.txt
         run: |
