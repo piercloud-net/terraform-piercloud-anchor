@@ -4007,8 +4007,8 @@ def slice_scope(cfg):
 
     Item 3 is the other half of the same sentence: the manifest only DRAWS rows.
     Nothing here - no row, no manifest field, no URL - reaches an unlock, a trust
-    decision or a key. This function decides how much the dashboard may SAY, and
-    it is the only place that decides it.
+    decision or a key. slice_scope decides how much the dashboard may SAY, and it
+    is the only place that decides it.
     """
     if cfg.bound_slice:
         return "bound" if cfg.bound_slice == cfg.alias else "mismatch"
