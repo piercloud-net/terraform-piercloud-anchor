@@ -2320,11 +2320,16 @@ img_updater_disable() { # IMG_AUTO_UPDATES=off: remove the updater + the current
 # RECORDING_WITNESS_PAUSED=1 (a non-secret variable on the anchor's
 # environment) keeps the configured witness installed with its timer disabled
 # and stopped: no runs, no pages. The pause is never silent: a status row
-# "recording witness paused" (group anchor, no heartbeat, no alert) carries
-# one red result naming the variable. Deleting the variable and re-applying
+# "recording witness: paused (un-runnable, #296)" (group anchor, no heartbeat,
+# no alert) carries one red result that says why: since 2026-12-18 the witness
+# cannot complete a run at all (DeltaTooLong: ListObjectsV2 audit/ range
+# exceeded 1000 pages - the repair sweep's range listing hits the same cap), so
+# a row naming only the switch would tell a reader the wrong thing: the pause is
+# not a knob someone turned for convenience, it is the only form the claim can
+# take until the listing goes by day. Deleting the variable and re-applying
 # resumes the witness (install + acceptance, the normal path) and the row goes.
 RECORDING_WITNESS_PAUSED_TOKEN_FILE="${RECORDING_WITNESS_PAUSED_TOKEN_FILE:-/etc/pc/recording-witness-paused.token}"
-RECORDING_WITNESS_PAUSED_ROW="recording witness paused"
+RECORDING_WITNESS_PAUSED_ROW="recording witness: paused (un-runnable, #296)"
 
 recording_witness_paused() { # 0 = paused, 1 = not paused; any other value refuses
   case "${RECORDING_WITNESS_PAUSED:-}" in
@@ -2371,9 +2376,9 @@ recording_witness_paused_report() { # one red result on the paused row (the row 
   key="$(img_gatus_key "$RECORDING_WITNESS_PAUSED_ROW")"
   tok="$(cat "$RECORDING_WITNESS_PAUSED_TOKEN_FILE" 2>/dev/null || true)"
   [ -n "$tok" ] || return 1
-  # error text, URI-encoded: "paused by RECORDING_WITNESS_PAUSED=1 (#299): the witness is not checking recordings"
+  # error text, URI-encoded: "paused by RECORDING_WITNESS_PAUSED=1 (#299): it cannot run until its listing goes by day (#296) - recordings are not being checked"
   curl -fsS --max-time 15 -X POST -K - -o /dev/null \
-    "http://127.0.0.1:${GATUS_PORT}/api/v1/endpoints/${key}/external?success=false&error=paused%20by%20RECORDING_WITNESS_PAUSED%3D1%20%28%23299%29%3A%20the%20witness%20is%20not%20checking%20recordings" <<WP_AUTH_EOF
+    "http://127.0.0.1:${GATUS_PORT}/api/v1/endpoints/${key}/external?success=false&error=paused%20by%20RECORDING_WITNESS_PAUSED%3D1%20%28%23299%29%3A%20it%20cannot%20run%20until%20its%20listing%20goes%20by%20day%20%28%23296%29%20-%20recordings%20are%20not%20being%20checked" <<WP_AUTH_EOF
 header = "Authorization: Bearer ${tok}"
 WP_AUTH_EOF
 }

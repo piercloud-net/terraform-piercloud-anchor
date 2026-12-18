@@ -8724,7 +8724,7 @@ pause_case() { # $1 = RECORDING_WITNESS_PAUSED, $2 = what is-enabled answers; ru
 }
 pause_rc=0; pause_case 1 disabled || pause_rc=$?
 is "pause: a paused run completes" "0" "$pause_rc"
-has "pause: the row is rendered" "$(cat "${PAUSE_DIR}/items")" "  - name: recording witness paused"
+has "pause: the row is rendered" "$(cat "${PAUSE_DIR}/items")" "  - name: recording witness: paused (un-runnable, #296)"
 has "pause: the row sits in group anchor" "$(cat "${PAUSE_DIR}/items")" "    group: anchor"
 lacks "pause: the row has no heartbeat (nothing pushes it again)" "$(cat "${PAUSE_DIR}/items")" "heartbeat"
 lacks "pause: the row has no alert (the pause pages nobody)" "$(cat "${PAUSE_DIR}/items")" "alerts"
