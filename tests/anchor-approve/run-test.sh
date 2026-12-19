@@ -39,7 +39,15 @@ is() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (expected '$2', got '$3')"
 [ -f "$SH" ] || { printf 'FAIL %s missing\n' "$SH"; exit 1; }
 [ -f "$PY" ] || { printf 'FAIL %s missing\n' "$PY"; exit 1; }
 bash -n "$SH" && ok "the tool parses (bash -n)" || bad "the tool parses (bash -n)"
-python3 -m py_compile "$PY" && ok "the approver compiles" || bad "the approver compiles"
+# Compile WITHOUT writing bytecode: tools/ is a production surface and a stray
+# __pycache__/*.pyc is a binary in it (measured: the broker-provision-dns pin
+# reds "production surface files contain NUL bytes").
+export PYTHONDONTWRITEBYTECODE=1
+if python3 -c 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")' "$PY"; then
+  ok "the approver compiles"
+else
+  bad "the approver compiles"
+fi
 
 # (a) guards
 rc=0; out="$("$SH" 2>&1)" || rc=$?
@@ -129,6 +137,7 @@ has "the refusal names 'pm.sh names' as the way to get the exact name" "$out" "p
 # (e) the TOTP leg: an item carries a SEED. RFC 6238's SHA-1 vector, pinned clock.
 vector="$(python3 - "$PY" <<'PYEOF'
 import importlib.util, sys, time
+sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("approve", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
