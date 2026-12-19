@@ -451,7 +451,9 @@ has "(g) converge line: timers" "$OUT" "timers enabled with their drop-ins, repo
 has "(g) converge line: gated reboot timer" "$OUT" "piercloud-os-reboot.timer at 03:30 UTC, gated on reboot-required / no provision run / no tang rotation (OK)"
 has "(g) converge line: UTC" "$OUT" "box timezone is UTC (OK)"
 ITEM="$(cat "$OS_UPD_STATE_DIR/items")"
-has "(h) item: name" "$ITEM" "  - name: os-security-updates"
+# Row names render as QUOTED YAML scalars (#315/#317): an unquoted name with a
+# colon or a '#' invalidates the whole config.yaml (measured 2026-12-18).
+has "(h) item: name" "$ITEM" '  - name: "os-security-updates"'
 has "(h) item: group anchor" "$ITEM" "    group: anchor"
 has "(h) item: heartbeat 26h" "$ITEM" "      interval: 26h"
 lacks "(h) item without push channel has no alerts" "$ITEM" "alerts:"
@@ -557,7 +559,7 @@ cp "$OS_UPD_STATE_DIR/items" "$WORK/item-alert"
 has "(h) item with push channel carries an alerts stanza" "$(cat "$WORK/item-alert")" "    alerts:"
 if gatus_render alert "$WORK/item-alert"; then ok "(h) render with an alerting item passes the C4 ledger"; else bad "(h) render with an alerting item"; sed -n '1,5p' "$WORK/g-alert/out.log"; fi
 GC="$(cat "$G")"
-has "(h) external-endpoints rendered" "$GC" $'\nexternal-endpoints:\n  - name: os-security-updates\n    group: anchor\n'
+has "(h) external-endpoints rendered" "$GC" $'\nexternal-endpoints:\n  - name: "os-security-updates"\n    group: anchor\n'
 has "(h) ledger names the external row" "$(cat "$WORK/g-alert/out.log")" "os-security-updates"
 yaml_ok "(h) YAML parses with one external endpoint (token, 26h heartbeat)" "$G"
 unset NTFY_TOPIC
