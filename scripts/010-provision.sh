@@ -2387,6 +2387,13 @@ recording_witness_paused_timer_off() { # disable + stop the witness timer, verif
   [ "$(systemctl is-active pc-recording-witness.timer 2>/dev/null || true)" != active ] \
     || die "recording witness pause: pc-recording-witness.timer is still active - refusing to report a pause that is not one"
   log "recording witness PAUSED by RECORDING_WITNESS_PAUSED=1 (#299): timer disabled and stopped"
+  # The cadence the witness WILL use when it resumes (owner ruling 2026-12-19,
+  # t865 A): while it is paused there is no verdict run to read it from, and a
+  # dispatch log that says only "paused" leaves "how loud is this box"
+  # unanswered. The literals below are the witness module own defaults
+  # (Config: renotify 14400, quiet 86400); tests/recording-witness greps them
+  # here against the module defaults, so a drift is red rather than a quiet lie.
+  log "witness notify window: renotify=${RECORDING_WITNESS_RENOTIFY_SECONDS:-14400}s quiet=${RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS:-86400}s (applies when the witness resumes: a change and a new cause page at once, an unchanged failure reminds at renotify)"
 }
 
 recording_witness_paused_report() { # one red result on the paused row (the row says why; no alert is attached)
@@ -9974,6 +9981,11 @@ def main():
         # the same rules as any other un-landed notification.
         "publish_failed": bool(publish_failed),
         "publish_failures": publish_failures_out,
+        # The cadence this run ACTUALLY used (write-only disclosure, like the
+        # ack identities): the run-once acceptance prints it, so a dispatch log
+        # says what the box is doing, and a hand-set knob must agree with what
+        # the run did instead of being inferred from the built-in default.
+        "notify_window": {"renotify": int(renotify), "quiet_renotify": int(quiet_renotify)},
         # The causes that landed in pushes during the CURRENT error episode;
         # cleared whenever the state is not error (Q2).
         "error_causes_notified": sorted(notified_causes) if state == "error" else [],
@@ -10375,6 +10387,28 @@ recording_witness_run_once() { # run one check now and surface the verdict
       # still possible - the operator must know what that id stands for.
       log "witness ack identities truncated: ${ack_folded} tail identity(ies) folded into the ack-overflow id (one ack entry covers the fold; a change inside it moves that id)"
     fi
+  fi
+  notify_renotify="$(jq -r '.notify_window.renotify // ""' "${RECORDING_WITNESS_STATE_DIR}/state.json" 2>/dev/null || true)"
+  notify_quiet="$(jq -r '.notify_window.quiet_renotify // ""' "${RECORDING_WITNESS_STATE_DIR}/state.json" 2>/dev/null || true)"
+  case "${notify_renotify}" in ''|*[!0-9]*) notify_renotify="" ;; esac
+  case "${notify_quiet}" in ''|*[!0-9]*) notify_quiet="" ;; esac
+  if [ -n "${notify_renotify}" ] && [ -n "${notify_quiet}" ]; then
+    # The two cadences the RUN used, not the built-in defaults (owner ruling
+    # 2026-12-19, t865 A): a state change and a new cause class page at once,
+    # an unchanged non-green state reminds at renotify, or at quiet while its
+    # finding set is the operator pinned/acked one. Printed here so one
+    # dispatch log answers "how loud is this box" without reading the box.
+    log "witness notify window: renotify=${notify_renotify}s quiet=${notify_quiet}s (change and new cause page at once; an unchanged failure reminds at renotify)"
+  fi
+  publish_failures="$(jq -r '.publish_failures // 0' "${RECORDING_WITNESS_STATE_DIR}/state.json" 2>/dev/null || true)"
+  publish_failed="$(jq -r '.publish_failed // false' "${RECORDING_WITNESS_STATE_DIR}/state.json" 2>/dev/null || true)"
+  case "${publish_failures}" in ''|*[!0-9]*) publish_failures=0 ;; esac
+  if [ "${publish_failed}" = "true" ]; then
+    # A failed publish is a FAILURE (t865 A): the operator was not told, the
+    # notify bookkeeping did not advance, and the next run retries. Say it on
+    # the acceptance line so a green-looking box with a dead topic is visible
+    # in the one place the operator reads.
+    warn "witness publish: FAILED - ${publish_failures} consecutive push(es) did not land; the notify bookkeeping did not advance and the next run retries"
   fi
   coverage_mode="$(jq -r '.observed.coverage.mode // ""' "${RECORDING_WITNESS_STATE_DIR}/state.json" 2>/dev/null || true)"
   if [ -n "${coverage_mode}" ]; then

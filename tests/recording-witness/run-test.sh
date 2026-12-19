@@ -8735,6 +8735,11 @@ is "pause: the timer is stopped twice (before the render, after the install)" "2
 has "pause: the early stop is in the row step (before the Gatus render and the puller)" "$(sed -n '/^recording_witness_paused_item_add() {/,/^}/p' "$PROVISION")" "recording_witness_paused_timer_off"
 lacks "pause: no acceptance run starts the service" "$(cat "${PAUSE_DIR}/log")" "systemctl start"
 has "pause: the red result goes to the paused row" "$(cat "${PAUSE_DIR}/log")" "/api/v1/endpoints/anchor_recording-witness-paused-(un-runnable---see-issue-296)/external?success=false&error=paused%20by%20RECORDING_WITNESS_PAUSED%3D1"
+# t865 A: the paused path still answers "how loud is this box". The literals it
+# prints must be the witness module own defaults (pinned in the python block),
+# so a drift between the shell fallback and Config is red instead of a quiet
+# lie on the one box that cannot run the check to prove otherwise.
+has "pause: the paused path prints the cadence it will use" "$(cat "${PAUSE_DIR}/out")" "witness notify window: renotify=14400s quiet=86400s"
 has "pause: the push authenticates on stdin, not argv" "$(cat "${PAUSE_DIR}/log")" 'header = "Authorization: Bearer <64hex>"'
 lacks "pause: the token never reaches curl's argv" "$(grep '^curl ' "${PAUSE_DIR}/log")" "$(cat "${PAUSE_DIR}/etc/recording-witness-paused.token")"
 has "pause: the run log says how to resume" "$(cat "${PAUSE_DIR}/out")" "Delete the variable and re-apply to resume"
@@ -8793,7 +8798,9 @@ unset FAKE_START_RC FAKE_NO_INVOCATION_BUMP FAKE_NO_STATE_WRITE FAKE_NEW_UPDATED
       FAKE_MERGE_FIRST_START FAKE_RETRY_NO_STATE_WRITE FAKE_START_COUNT_FILE FAKE_SERVICE_ACTIVE_POLLS \
       FAKE_ACTIVE_POLL_FILE FAKE_ACTIVE_STATE FAKE_SLEEP_NOWAIT FAKE_SLEEP_COUNT_FILE FAKE_SLEEP_ARGS_FILE
 seed_state() { # $1 = state, $2 = updated_at (wall clock), $3 = run_seq (default 41)
-  printf '{"version":2,"state":"%s","detail":"sessions=1 uploads=0 audit_objects=3 recordings_objects=1 heartbeat_age=45s recording recordings/%s.tar session %s","updated_at":"%s","run_seq":%s,"last_notify_epoch":0,"signature":"%s"}\n' \
+  # notify_window is the run's own disclosure of the cadence it used (t865 A);
+  # the run-once acceptance prints it, so the fixture models a current record.
+  printf '{"version":2,"state":"%s","detail":"sessions=1 uploads=0 audit_objects=3 recordings_objects=1 heartbeat_age=45s recording recordings/%s.tar session %s","updated_at":"%s","run_seq":%s,"last_notify_epoch":0,"notify_window":{"renotify":14400,"quiet_renotify":86400},"signature":"%s"}\n' \
     "$1" "${SID}" "${SID}" "$2" "${3:-41}" "${SIGNATURE_SEED}" >"${WORK}/state/state.json"
 }
 seed_repair_state() { # $1 = invocation id recorded by an EARLIER repair run
@@ -8835,6 +8842,12 @@ esac
 case "${runonce_out}" in
   *"witness finding signature: ${SIGNATURE_SEED}"*) ok "run-once surfaces the finding signature for pinning" ;;
   *) bad "run-once signature line missing: ${runonce_out}" ;;
+esac
+# t865 A: the run-once acceptance also says the two cadences the RUN used (not
+# the built-in defaults), so one dispatch log answers "how loud is this box".
+case "${runonce_out}" in
+  *"witness notify window: renotify="*) ok "run-once surfaces the cadence the run used (t865 A)" ;;
+  *) bad "run-once notify-window line missing: ${runonce_out}" ;;
 esac
 # Issue #223: the acceptance prints the CURRENT finding identities in the
 # copy-pasteable ACK SPACE form RECORDING_WITNESS_ACK_IDENTITIES takes -
@@ -11351,6 +11364,12 @@ if len(captured) != 1:
     raise SystemExit("repeat alert inside the window must not push, got %d" % len(captured))
 state_path = os.path.join(state_dir, "state.json")
 record = json.load(open(state_path))
+# t865 A: the record discloses the cadence the RUN used (the acceptance prints
+# it, so one dispatch log says how loud the box is). This env sets 1800, so the
+# field must follow the knob rather than restate the built-in default.
+if record.get("notify_window") != {"renotify": 1800, "quiet_renotify": 86400}:
+    raise SystemExit("the record must disclose the cadence this run used: %r"
+                     % (record.get("notify_window"),))
 record["last_notify_epoch"] = int(datetime.datetime.now(datetime.timezone.utc).timestamp()) - 1801
 json.dump(record, open(state_path, "w"))
 codes.append(module.main())
