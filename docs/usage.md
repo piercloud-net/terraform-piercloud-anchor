@@ -148,8 +148,12 @@ The anchor already watches tang itself and the shared platform. On a slice-manag
   manifest and draws no tenant row at all (not even `your piercloud`), and the dashboard is the
   platform's alone; the run says so once, on purpose, because an anchor that watches a slice it is not
   bound to is a promise nobody made. A slice named in the exception has every tenant-scoped row labelled
-  `your piercloud (testing, not bound)`, `blog (testing, not bound)`, …, and those rows NEVER PAGE: the
-  label is a display fact, a notification is an act. The exception is a bridge, tracked by
+  `your piercloud (testing, not bound)`, `blog (testing, not bound)`, … — and those rows PAGE exactly like a
+  bound slice's (owner 2026-12-19, t862: "why don't we get paged? we should"): the label is the scope's only
+  effect on a row. The page rides this anchor's own `NTFY_TOPIC` §9 topic, so an unbound slice whose rows
+  exist only by hand still reaches the person who owns both ends — class 5 after three failed 60 s checks
+  (a short blip never pages), with the one recovery page when the episode ends. No topic configured, no
+  stanza: a page with nowhere to go is not a promise. The exception is a bridge, tracked by
   [issue #311](https://github.com/piercloud-net/terraform-piercloud-anchor/issues/311), and it goes when
   slice-anchor binding is re-implemented. Nothing about the manifest reaches an unlock, a trust decision
   or a key — it only draws rows.

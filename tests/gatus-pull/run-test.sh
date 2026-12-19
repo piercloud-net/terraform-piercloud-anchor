@@ -75,7 +75,7 @@ command -v python3 >/dev/null 2>&1 || { printf 'FAIL python3 is required\n'; exi
 
 pass=0
 fail=0
-MIN_CHECKS=393
+MIN_CHECKS=404
 ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
 is()  { # $1 label, $2 expected, $3 actual
@@ -458,6 +458,14 @@ row_block() { awk -v n="$1" '$0 == "  - name: " n { f=1 } f && /^  - name: / && 
 # (lens 292 r1 functional F1: an alerting revert makes the grammar refuse the
 # row, the fragment is held at the seed, and a bare `lacks` on an empty block
 # passes on nothing). This asserts presence first, then the absence.
+has_row() { # $1 label, $2 row name, $3 needle - the mirror of lacks_row
+  local block; block="$(row_block "$2")"
+  case "$block" in
+    "  - name: $2"*) ;;
+    *) bad "$1 (no '$2' row in the fragment: the presence would be vacuous)"; return ;;
+  esac
+  case "$block" in *"$3"*) ok "$1" ;; *) bad "$1 (missing: $3)" ;; esac
+}
 lacks_row() { # $1 label, $2 row name, $3 needle
   local block; block="$(row_block "$2")"
   case "$block" in
@@ -1316,9 +1324,13 @@ is "banner path: the canonical path is accepted again (rc)" "0" "$rc"
 # testing". So the puller reads a slice's manifest ONLY for a slice explicitly
 # bound to it (GATUS_PULL_BOUND_SLICE) or named in the explicit unbound-testing
 # exception (GATUS_PULL_TESTING_SLICE); the exception's rows say so in their name
-# and never page; and everything the manifest draws is a ROW - nothing here
-# reaches an unlock or a trust decision, which the last group states as the code
-# fact it is.
+# AND page exactly like a bound slice's (owner 2026-12-19, t862: "so B for now but
+# why don't we get paged? we should" - the exception stands in for the missing
+# binding, so it must carry the binding's consequence: an unbound slice whose
+# rows exist only by hand is still the tenant's alarm, and the anchor's push
+# channel is the owner's own topic, not a claim of authority over the slice); and
+# everything the manifest draws is a ROW - nothing here reaches an unlock or a
+# trust decision, which the last group states as the code fact it is.
 row_names() { grep '^  - name: ' "$FRAGMENT" | sed 's/^  - name: //'; }
 
 # bound: the bytes are the golden's, and no row carries the testing word
@@ -1332,9 +1344,11 @@ is "scope bound: pull exits 0" "0" "$rc"
 lacks "scope bound: no row says testing, not bound" "$(cat "$FRAGMENT")" "(testing, not bound)"
 if cmp -s "$FRAGMENT" "$GOLDEN"; then ok "scope bound: the fragment is byte-for-byte the pre-ruling golden"; else bad "scope bound: a bound anchor's fragment moved"; fi
 
-# testing: the same document, every tenant-scoped row labelled, and no alert
-# stanza on any of them - an anchor draws a row for a slice it is not bound to,
-# and does not page for it.
+# testing: the same document, every tenant-scoped row labelled - and every one
+# of those rows carrying the same alert stanza a bound slice's rows carry. The
+# episode shape is Gatus's own: failure-threshold 3 at a 60 s interval is three
+# minutes of real outage before the first page (a short blip never pages), and
+# send-on-resolved sends the one recovery page when it is over.
 new_case scope-testing
 python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
 python3 "${HARNESS_DIR}/fixtures.py" platform valid >"$CASE/platform.json"
@@ -1347,8 +1361,40 @@ has "scope testing: the slice row says testing, not bound" "$(row_names)" "your 
 has "scope testing: the gate row says testing, not bound" "$(row_names)" "private (gate) (testing, not bound)"
 has "scope testing: the manifest's own row says testing, not bound" "$(row_names)" "blog (testing, not bound)"
 has "scope testing: the platform row is untouched" "$(row_names)" "platform"
-lacks "scope testing: the slice row carries no alert stanza" "$(awk '/  - name: your piercloud \(testing/,/^  - name: private/' "$FRAGMENT")" "alerts:"
+has_row "scope testing: the slice row pages (t862: an unbound slice's outage is still the tenant's alarm)" \
+  "your piercloud (testing, not bound)" "    alerts:"
+has_row "scope testing: the slice row's page is class 5, the same urgency a bound slice gets" \
+  "your piercloud (testing, not bound)" 'TRIGGERED: "5"'
+has_row "scope testing: the slice row waits for three failed checks, so a blip does not page" \
+  "your piercloud (testing, not bound)" "failure-threshold: 3"
+has_row "scope testing: the slice row sends the one recovery page when the episode ends" \
+  "your piercloud (testing, not bound)" "send-on-resolved: true"
+has_row "scope testing: the gate row pages too" "private (gate) (testing, not bound)" "    alerts:"
+has_row "scope testing: a manifest site row keeps its own class-4 stanza" "blog (testing, not bound)" "    alerts:"
+has_row "scope testing: a manifest site row keeps its own class-4 priority" "blog (testing, not bound)" "priority: 4"
+lacks_row "scope testing: a manifest site row is never the class-5 night-emergency bridge" \
+  "blog (testing, not bound)" 'TRIGGERED: "5"'
 if grep -q '^  - name: your piercloud$' "$FRAGMENT"; then bad "scope testing: an unlabelled slice row survived"; else ok "scope testing: no row claims an unlabelled slice"; fi
+
+# testing with no push channel: the same rows, no stanza anywhere - a page with
+# nowhere to go is not a promise, and the render warns about it. The install case
+# above EXPORTS NTFY_TOPIC into this harness's own environment, so "no push
+# channel" has to be unset for the puller's process: the case env file carries no
+# topic either way, and without the -u the puller would inherit pc-test and this
+# case would prove nothing.
+pull_no_topic() { ( cd "$CASE" && env -u NTFY_TOPIC -u NTFY_TOKEN GATUS_PULLER_ENV_FILE="$CASE/env" \
+  PYTHONPATH="${WORK}/stub" STUB_CURL_DIR="$CASE/curl" bash "${WORK}/pull.sh" "$@" >"$CASE/stdout.log" 2>"$CASE/stderr.log" ); }
+pull_rc_no_topic() { local rc=0; pull_no_topic "$@" || rc=$?; printf '%s' "$rc"; }
+new_case scope-testing-notopic
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+python3 "${HARNESS_DIR}/fixtures.py" platform valid >"$CASE/platform.json"
+sed -i 's/^GATUS_PULL_BOUND_SLICE=pier$/GATUS_PULL_TESTING_SLICE=pier/' "$CASE/env"
+rc="$(pull_rc_no_topic)"
+is "scope testing, no topic: pull exits 0" "0" "$rc"
+lacks "scope testing, no topic: no row carries an alert stanza" "$(cat "$FRAGMENT")" "alerts:"
+has "scope testing, no topic: the rows are still drawn and labelled" "$(row_names)" "your piercloud (testing, not bound)"
+lacks_row "scope testing, no topic: the labelled slice row has no stanza to send" \
+  "your piercloud (testing, not bound)" "failure-threshold"
 
 # nothing declared: no tenant fetch at all, and the dashboard is the platform's
 new_case scope-none
