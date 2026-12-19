@@ -1380,7 +1380,9 @@ jobs:
           # Which slice this anchor may say anything about (owner ruling
           # 2026-12-18): SLICE_BOUND names the slice explicitly bound to it,
           # SLICE_TESTING names an explicit "unbound, testing" exception whose
-          # rows are labelled "(testing, not bound)" and never page. Neither
+          # rows are labelled "(testing, not bound)" and page exactly like a
+          # bound slice's (owner 2026-12-19, t862: "why don't we get paged? we
+          # should" - the label is the scope's only effect). Neither
           # unset = the anchor reads no slice manifest and draws no tenant row.
           # Both are the tenant alias the slice serves; one anchor declares one.
           SLICE_BOUND: ${{ vars.SLICE_BOUND }}

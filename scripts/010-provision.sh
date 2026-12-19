@@ -3676,11 +3676,22 @@ def render_fragment(alias, role, alerting, platform_entries, tenant_entries, sco
     or none (no slice is declared to this anchor: no tenant row is drawn)."""
     rows = []
     suffix = scope_suffix(scope)
-    # A row about a slice this anchor is not bound to never pages: a label is a
-    # display fact, a notification is an act, and the anchor has no authority
-    # over a slice no binding names (owner ruling 2026-12-18, item 3: the
-    # manifest only draws rows).
-    tenant_alerting = alerting and scope != "testing"
+    # The testing scope's ONLY effect on a row is its label (owner ruling
+    # 2026-12-18, item 2). Item 3's other half - that an unbound slice's rows
+    # never page - was reversed by the same owner on 2026-12-19 (t862: "so B for
+    # now but why don't we get paged? we should"), and this is the line that
+    # carried it.
+    #
+    # The reason is the ruling's own premise: with slice-anchor binding still
+    # unbuilt, the hand-typed exception is the ONLY reason these rows exist, so a
+    # page about them is the whole point of drawing them. And the page rides THIS
+    # anchor's channel (NTFY_TOPIC, docs/usage.md section 9) - the topic of the
+    # person who owns both ends, not a message about somebody else's slice - so
+    # paging is a report of what the box can see, not a claim of authority over a
+    # slice no binding names. Everything item 3 forbids still holds: nothing
+    # here - no row, no manifest field, no URL - reaches an unlock, a trust
+    # decision or a key.
+    tenant_alerting = alerting
     platform_url = "https://platform.piercloud.net/healthz"
     host_rows = []
     edge_rows = []
@@ -3834,9 +3845,15 @@ def verify_fragment_text(text):
                     raise FragmentError("row %r has a non-canonical alert stanza" % name)
                 # Class policy (D5): platform / slice / gate rows are
                 # night-emergency (class 5, ntfy-JSON bridge); public tenant
-                # rows are class 4 (native ntfy, no resolve).
+                # rows are class 4 (native ntfy, no resolve). The testing scope
+                # appends a label to a tenant-scoped row's name (scope_suffix),
+                # and the label makes no row a different row: the policy reads
+                # the pinned identity THROUGH it, or a labelled
+                # `your piercloud (testing, not bound)` would be graded class 4
+                # and its own class-5 stanza refused.
+                bare = name[:-len(TESTING_SUFFIX)] if name.endswith(TESTING_SUFFIX) else name
                 is_class5_row = (
-                    name in ("platform", "your piercloud", "private (gate)", "shared (gate)")
+                    bare in ("platform", "your piercloud", "private (gate)", "shared (gate)")
                     or fields["group"] == "platform"
                 )
                 if is_class5_row and stanza_class != 5:
@@ -4697,7 +4714,9 @@ gatus_puller_install() { # render + install script, env file, seed fragment and 
     printf 'GATUS_PULL_BOUND_SLICE=%q\n' "${SLICE_BOUND:-}"
     printf '%s\n' "# The explicit \"unbound, testing\" exception: a slice this anchor may watch"
     printf '%s\n' "# while slice-anchor binding is still owed. Its rows are labelled"
-    printf '%s\n' "# \"(testing, not bound)\" in Gatus and never page. Tracked by"
+    printf '%s\n' "# \"(testing, not bound)\" in Gatus and page exactly like a bound slice's"
+    printf '%s\n' "# (owner 2026-12-19, t862: the exception stands in for the binding, so it"
+    printf '%s\n' "# carries the binding's alarm too). Tracked by"
     printf '%s\n' "# https://github.com/piercloud-net/terraform-piercloud-anchor/issues/311"
     printf '%s\n' "# (remove this line, not just the value, when the binding lands)."
     printf 'GATUS_PULL_TESTING_SLICE=%q\n' "${SLICE_TESTING:-}"
