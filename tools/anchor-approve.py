@@ -30,8 +30,11 @@ import time
 import urllib.parse
 import urllib.request
 
-import websocket
-
+# websocket-client is imported inside Tab, not here: the seed-to-code leg is pure
+# stdlib and is exercised on its own (tests/anchor-approve pins the RFC 6238
+# vector), and a host without the browser dependency must be able to load the
+# module to run that check instead of failing at import (measured on the CI
+# runner, where websocket-client is not installed).
 BASE = os.environ.get("ANCHOR_APPROVE_CDP_BASE") or "http://127.0.0.1:9333"
 READY_TIMEOUT = 30.0
 STEP_WAIT = 15.0
@@ -44,6 +47,8 @@ def targets():
 
 class Tab:
     def __init__(self, page):
+        import websocket  # the browser dependency, loaded only when a browser is driven
+
         self.ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=30)
         self.n = 0
 

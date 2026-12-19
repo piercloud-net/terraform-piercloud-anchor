@@ -141,7 +141,19 @@ PYEOF
 is "the RFC 6238 vector computes from a bare seed and from an otpauth URI" \
   "287082,287082," "$vector"
 
-# (f) no vault read in this tree's tooling
+# (f) the module loads without the browser dependency, so the seed leg is
+# runnable on a host that has python3 and nothing else (the CI runner has no
+# websocket-client; importing it at module level failed the job, measured).
+if python3 - "$PY" <<'PYEOF'
+import sys
+sys.modules["websocket"] = None          # any top-level import of it now raises
+path = sys.argv[1]
+exec(compile(open(path, encoding="utf-8").read(), path, "exec"), {"__name__": "approve"})
+PYEOF
+then ok "the approver imports without websocket-client (browser dep is lazy)"
+else bad "the approver imports without websocket-client (browser dep is lazy)"
+fi
+# (f2) no vault read in this tree's tooling
 lacks "the approver has no Bitwarden call" "$(cat "$PY")" "bw "
 lacks "the wrapper never calls bw" "$("$SH" --help 2>&1; cat "$SH")" "bw get"
 has "the wrapper resolves through pm.sh get --to" "$(cat "$SH")" 'get --item "$item" username --to'
