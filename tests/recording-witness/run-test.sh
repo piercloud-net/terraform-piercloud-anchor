@@ -10691,6 +10691,30 @@ for label, actual, expected in [
                           module.finding_signature("error", []),
                           module.finding_signature("error", []),
                           {module.finding_signature("error", [])}, 86400), True),
+    # t865 A (owner ruling 2026-12-19): the witness pages ONCE when a state
+    # changes and then, for a failure that does not move, at most one "still
+    # failing since T" reminder every FOUR HOURS. The episode rules (#281)
+    # already collapse a broken-witness storm to one push; the window is what
+    # decides how loud the durable break stays after that, and 14400 s is the
+    # ruling. A new cause class inside the window still pages at once.
+    ("the 4h window renotifies a durable error at exactly 14400s",
+     module.should_notify("error", now - 14400, "error", now, 14400, 0, 0,
+                          module.finding_signature("error", ["view-cap"]),
+                          module.finding_signature("error", ["view-cap"]),
+                          frozenset(), 86400, [], frozenset(), False,
+                          ["view-cap"], {"view-cap"}), True),
+    ("the 4h window stays quiet one second inside it",
+     module.should_notify("error", now - 14399, "error", now, 14400, 0, 0,
+                          module.finding_signature("error", ["view-cap"]),
+                          module.finding_signature("error", ["view-cap"]),
+                          frozenset(), 86400, [], frozenset(), False,
+                          ["view-cap"], {"view-cap"}), False),
+    ("a new error cause still pages inside the 4h window",
+     module.should_notify("error", now - 60, "error", now, 14400, 0, 0,
+                          module.finding_signature("error", ["clock-skew", "view-cap"]),
+                          module.finding_signature("error", ["view-cap"]),
+                          frozenset(), 86400, [], frozenset(), False,
+                          ["clock-skew", "view-cap"], {"view-cap"}), True),
     # Issue #223: the acknowledged identity set. The quiet window governs iff
     # EVERY current ACK identity is acked; the change trigger still fires for an
     # identity outside the set. Positional tail: quiet_signatures,
@@ -10779,6 +10803,40 @@ for label, actual, expected in [
 ]:
     if actual is not expected:
         raise SystemExit("should_notify %s: expected %r got %r" % (label, expected, actual))
+# t865 A (owner ruling 2026-12-19): a reminder says SINCE WHEN. The first page
+# of a failure is the state change and carries the run's own detail; every
+# later push of an UNCHANGED non-green state leads with the episode start the
+# record already carries (state_since_epoch, armed on the transition), never
+# with this run's clock - a reminder without a start reads like a new failure,
+# which is exactly the loudness the ruling removes.
+EPISODE_START = now - 7200
+EPISODE_STAMP = module.utc_stamp(
+    datetime.datetime.fromtimestamp(EPISODE_START, datetime.timezone.utc))
+for label, actual, expected in [
+    ("a repeat of an unchanged error leads with the episode start",
+     module.notify_body("error: view cap", "error", "error", EPISODE_START),
+     "still failing since %s\nerror: view cap" % EPISODE_STAMP),
+    ("a repeat of an unchanged alert leads with the episode start",
+     module.notify_body("alert: heartbeat-stale", "alert", "alert", EPISODE_START),
+     "still failing since %s\nalert: heartbeat-stale" % EPISODE_STAMP),
+    ("a state CHANGE is not a reminder",
+     module.notify_body("error: view cap", "error", "alert", EPISODE_START),
+     "error: view cap"),
+    ("a first-ever non-green run is not a reminder",
+     module.notify_body("error: view cap", "error", None, EPISODE_START),
+     "error: view cap"),
+    ("a green body stays the run's own detail",
+     module.notify_body("all checks passed", "ok", "ok", EPISODE_START),
+     "all checks passed"),
+    ("a record with no episode start invents no timestamp",
+     module.notify_body("error: view cap", "error", "error", 0),
+     "error: view cap"),
+    ("a nonsense episode start invents no timestamp either",
+     module.notify_body("error: view cap", "error", "error", None),
+     "error: view cap"),
+]:
+    if actual != expected:
+        raise SystemExit("notify_body %s: expected %r got %r" % (label, expected, actual))
 
 # Config defaults, bounds and pin validation are behavior, not decoration.
 # The six required values are set for these checks only, then restored.
@@ -10797,14 +10855,16 @@ os.environ.update(config_env)
 for name in config_knobs:
     os.environ.pop(name, None)
 config = module.Config()
-if config.renotify != 1800 or config.quiet_renotify != 86400:
+# t865 A (owner ruling 2026-12-19): the reminder cadence for a failure that
+# does not move is FOUR HOURS, not the 30 minutes the witness shipped with.
+if config.renotify != 14400 or config.quiet_renotify != 86400:
     raise SystemExit("window defaults wrong: %r %r" % (config.renotify, config.quiet_renotify))
 config_logs = []
 real_log = module.log
 module.log = config_logs.append
 os.environ["RECORDING_WITNESS_RENOTIFY_SECONDS"] = "0"
-if module.Config().renotify != 1800:
-    raise SystemExit("an out-of-range renotify window must fall back to the default")
+if module.Config().renotify != 14400:
+    raise SystemExit("an out-of-range renotify window must fall back to the default (4h)")
 os.environ["RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS"] = "999999999"
 if module.Config().quiet_renotify != 86400:
     raise SystemExit("an out-of-range quiet window must fall back to the default")
@@ -11316,6 +11376,11 @@ if (record["state"] != "ok"
         or record.get("last_notify_epoch") != 1
         or record.get("last_notify_signature") == sig[0]):
     raise SystemExit("failed recovery must record the ok transition (state_since_run > last_notify_run) without advancing last_notify_epoch/last_notify_signature: %r" % record)
+# t865 A: a failed publish is a FAILURE, and the record says so. The window
+# above proves nothing was advanced; these two fields are how the operator (and
+# the next reader of state.json) can see the witness could not deliver.
+if record.get("publish_failed") is not True or int(record.get("publish_failures") or 0) < 1:
+    raise SystemExit("a failed publish must be recorded as a failure: %r" % record)
 flaky["fail"] = False
 codes.append(module.main())  # next green run retries the recovery push
 if len(captured) != 4:
@@ -11327,6 +11392,8 @@ if captured[-1].headers.get("Tags") != "white_check_mark":
 record = json.load(open(state_path))
 if int(record["last_notify_epoch"]) <= 1:
     raise SystemExit("recovery retry must advance last_notify_epoch")
+if record.get("publish_failed") is not False or record.get("publish_failures") != 0:
+    raise SystemExit("a landed publish must clear the failure record: %r" % record)
 codes.append(module.main())  # one success covers the transition: steady ok silent
 if len(captured) != 4:
     raise SystemExit("steady ok after a landed recovery must not push, got %d" % len(captured))

@@ -6478,7 +6478,15 @@ class Config(object):
         if not 0 <= self.recordings_list_seconds <= 86400:
             log("WARNING: RECORDING_WITNESS_RECORDINGS_LIST_SECONDS=%d is outside [0, 86400]; using the default 900" % self.recordings_list_seconds)
             self.recordings_list_seconds = 900
-        self.renotify = env_window("RECORDING_WITNESS_RENOTIFY_SECONDS", 1800)
+        # The reminder cadence for a failure that DOES NOT MOVE (owner ruling
+        # 2026-12-19, t865 A): a broken witness pages once when its state
+        # changes, then at most one "still failing since T" reminder every
+        # FOUR HOURS. It shipped at 1800 s, and with the one-page-per-episode
+        # rule (#281) that still meant a page every 30 minutes for a durable
+        # break - the operator hears the same unchanged failure on a drumbeat,
+        # which is how a real finding gets trained away. 14400 s is the ruling;
+        # the env knob still overrides it inside env_window's range.
+        self.renotify = env_window("RECORDING_WITNESS_RENOTIFY_SECONDS", 14400)
         self.quiet_renotify = env_window("RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS", 86400)
         self.quiet_signatures, quiet_error = parse_quiet_signatures(env("RECORDING_WITNESS_QUIET_SIGNATURE"))
         if quiet_error:
@@ -9094,6 +9102,30 @@ def notify(config, state, detail):
         return False
 
 
+def notify_body(detail, state, previous_state, since_epoch):
+    """The push body: a repeat of an unchanged non-green state says since when.
+
+    Owner ruling 2026-12-19 (t865 A): the first page of a failure IS the state
+    change; every later push of the same unchanged state is a REMINDER, and a
+    reminder that does not say since when is indistinguishable from a new
+    failure - which is the loudness the ruling removes. `since_epoch` is the
+    episode start the record already carries (state_since_epoch, armed when the
+    persisted state changed), so the stamp is the failure's own start and never
+    this run's clock. A record that predates the field, or a nonsense value,
+    keeps the plain detail: no timestamp is invented.
+    """
+    if state == "ok" or previous_state != state:
+        return detail
+    try:
+        since = int(since_epoch)
+    except (TypeError, ValueError):
+        return detail
+    if since <= 0:
+        return detail
+    return "still failing since %s\n%s" % (
+        utc_stamp(datetime.fromtimestamp(since, timezone.utc)), detail)
+
+
 def should_notify(previous_state, last_epoch, state, now_epoch, renotify,
                   state_since_run=0, last_notify_run=0, signature="", last_signature="",
                   quiet_signatures=frozenset(), quiet_renotify=86400,
@@ -9799,7 +9831,7 @@ def main():
         notify_last_signature = ""
         notified_causes = set()
 
-    renotify = config.renotify if config is not None else 1800
+    renotify = config.renotify if config is not None else 14400  # t865 A: 4h
     quiet_renotify = config.quiet_renotify if config is not None else 86400
     quiet_signatures = config.quiet_signatures if config is not None else frozenset()
     ack_identities = config.ack_identities if config is not None else frozenset()
@@ -9852,20 +9884,48 @@ def main():
     if previous_state is not None and previous_state != state:
         state_since_run = run_seq
         state_since_epoch = now_epoch
+    # A FAILED PUBLISH IS A FAILURE (owner ruling 2026-12-19, t865 A). The
+    # operator was not told, so none of the notify bookkeeping may move - not
+    # the epoch, not the run id, not the signature, not the announced cause set
+    # - and the run records that it could not deliver. The next run then sees
+    # its window elapsed (or its change trigger still armed) and retries, so a
+    # channel that is down cannot buy itself a silent four hours with a push
+    # that never landed. None = nothing was attempted this run, which is not a
+    # verdict on the channel; a run with no topic configured never fails here
+    # (the operator chose not to be told).
+    publish_failed = None
     if should_notify(notify_previous_state, last_notify_epoch, state, now_epoch, renotify,
                      state_since_run, last_notify_run, signature, notify_last_signature,
                      quiet_signatures, quiet_renotify,
                      ack_ids, ack_identities, ack_configured,
                      error_causes, notified_causes):
-        if config is not None and notify(config, state, detail):
+        has_channel = config is not None and bool(config.ntfy_topic)
+        body = notify_body(detail, state, notify_previous_state, state_since_epoch)
+        if has_channel and notify(config, state, body):
             last_notify_epoch = now_epoch
             last_notify_run = run_seq
             last_notify_signature = signature
+            publish_failed = False
             if state == "error":
                 # A LANDED push records the causes it announced; a failed push
                 # leaves the set unchanged so the next run retries (exactly
                 # how last_notify_signature behaves).
                 notified_causes = notified_causes | set(error_causes)
+        elif has_channel:
+            publish_failed = True
+    stored_publish_failures = previous.get("publish_failures")
+    if (not isinstance(stored_publish_failures, int)
+            or isinstance(stored_publish_failures, bool)
+            or stored_publish_failures < 0):
+        stored_publish_failures = 0
+    if publish_failed is None:
+        # No push was owed this run: the channel is neither proven nor broken,
+        # so the count is carried rather than reset.
+        publish_failures_out = stored_publish_failures
+    elif publish_failed:
+        publish_failures_out = stored_publish_failures + 1
+    else:
+        publish_failures_out = 0
     observed_out = previous_observed
     summary_to_write = None
     if payload is not None:
@@ -9907,6 +9967,13 @@ def main():
         "last_notify_epoch": last_notify_epoch,
         "signature": signature,
         "last_notify_signature": last_notify_signature,
+        # A push that did NOT land is a failure, not a quiet run: whether this
+        # run's push was attempted and failed, and how many consecutive pushes
+        # have failed (reset by a landed one). The notify bookkeeping above
+        # stays where the last LANDED push left it, so the retry is governed by
+        # the same rules as any other un-landed notification.
+        "publish_failed": bool(publish_failed),
+        "publish_failures": publish_failures_out,
         # The causes that landed in pushes during the CURRENT error episode;
         # cleared whenever the state is not error (Q2).
         "error_causes_notified": sorted(notified_causes) if state == "error" else [],
