@@ -3346,11 +3346,43 @@ def parse_generated_at(value):
     return stamp.astimezone(datetime.timezone.utc)
 
 
+def human_lead(seconds):
+    """The lead in ONE whole unit, largest first: a magnitude a person can read.
+
+    "in the future" reads the same at 6 s and at 96 years, and this sentence is
+    what an operator (or a tenant) is paged with, so the number is the
+    diagnosis. Never a fraction: 5400 s is 1h, and the exact seconds ride the
+    same sentence in parentheses.
+    """
+    seconds = int(max(seconds, 0))
+    for size, unit in ((365 * 86400, "y"), (86400, "d"), (3600, "h"), (60, "m")):
+        if seconds >= size:
+            return "%d%s" % (seconds // size, unit)
+    return "%ds" % seconds
+
+
 def validate_generated_at(doc):
     stamp = parse_generated_at(doc.get("generated_at"))
     now = datetime.datetime.now(datetime.timezone.utc)
-    if stamp > now + datetime.timedelta(seconds=CLOCK_SKEW_SECONDS):
-        raise ManifestError("generated_at is in the future")
+    lead = (stamp - now).total_seconds()
+    if lead > CLOCK_SKEW_SECONDS:
+        # The lead and the stamp ARE the diagnosis (#328: the 2026-12-19 page).
+        # The pier BYOH slice's wall clock rode an inflated monotonic base into
+        # 2122 and then 2217 (pc-tenant #1641 / #2003), so this document was
+        # stamped 2122-02-10T03:00:00Z and the page said only "generated_at is
+        # in the future" - the same words six seconds of skew would produce, and
+        # no way to tell a broken clock from a broken document. The allowance
+        # itself is NOT widened: 300 s is the witness's own "a timestamp in the
+        # future is a clock fault" bound (pc-tenant's
+        # agent/internal/witness/recording/s3.go, ClockSkewLimit), a producer
+        # stamped from an absurd clock must never be accepted, and the
+        # producers' hour truncation only ever LOWERS a stamp, so it attenuates
+        # a skew and can never manufacture one.
+        raise ManifestError(
+            "generated_at is in the future: %s leads this clock by %s (%ds), past the %ds "
+            "allowance - the producer's clock is wrong, not the document"
+            % (stamp.strftime("%Y-%m-%dT%H:%M:%SZ"), human_lead(lead), int(lead),
+               CLOCK_SKEW_SECONDS))
 
 
 def validate_version(doc):

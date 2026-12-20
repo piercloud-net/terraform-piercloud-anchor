@@ -65,6 +65,11 @@ TENANT_RULES = {
     "bad-version": base(version=2),
     "wrong-tenant": base(tenant="other"),
     "future-generated-at": base(generated_at="2999-01-01T00:00:00Z"),
+    # The 2026-12-19 alert's own document: the pier BYOH slice's wall clock had
+    # ridden an inflated monotonic base into 2122 (its console carried
+    # "PCCLOCK-ABSURD year=2122 ... wall=4800138578", pc-tenant #1641/#2003), so
+    # this is the hour stamp that slice published. Synthetic otherwise.
+    "future-generated-at-2122": base(generated_at="2122-02-10T03:00:00Z"),
     "bad-generated-at": base(generated_at="not-a-time"),
     "empty-list": base(endpoints=[]),
     "disabled-with-entries": base(disabled=True),
