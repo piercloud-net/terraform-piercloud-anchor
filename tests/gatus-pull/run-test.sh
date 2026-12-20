@@ -75,7 +75,7 @@ command -v python3 >/dev/null 2>&1 || { printf 'FAIL python3 is required\n'; exi
 
 pass=0
 fail=0
-MIN_CHECKS=404
+MIN_CHECKS=415
 ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
 is()  { # $1 label, $2 expected, $3 actual
@@ -496,7 +496,7 @@ has "--state prints the rendered hash" "$(cat "$CASE/stdout.log")$(cat "$CASE/st
 has "--state prints last_success" "$(cat "$CASE/stdout.log")$(cat "$CASE/stderr.log")" "last_success"
 
 # ---- (c) tenant validation red rules --------------------------------------
-TENANT_RED="http-scheme port userinfo foreign-suffix ip-literal dollar control-char space quote backslash query fragment oversize-url too-many reserved-platform reserved-home reserved-slice reserved-host duplicate uppercase-name non-bool-alerts bad-version wrong-tenant future-generated-at bad-generated-at empty-list disabled-with-entries unknown-top-field unknown-entry-field endpoint-not-object endpoints-not-list file-scheme nested-three-labels deep-public missing-type bad-type-value bad-type-case bad-type-bool bad-type-object bad-type-list leading-hyphen-public leading-hyphen-private public-nested private-flat"
+TENANT_RED="http-scheme port userinfo foreign-suffix ip-literal dollar control-char space quote backslash query fragment oversize-url too-many reserved-platform reserved-home reserved-slice reserved-host duplicate uppercase-name non-bool-alerts bad-version wrong-tenant future-generated-at future-generated-at-2122 bad-generated-at empty-list disabled-with-entries unknown-top-field unknown-entry-field endpoint-not-object endpoints-not-list file-scheme nested-three-labels deep-public missing-type bad-type-value bad-type-case bad-type-bool bad-type-object bad-type-list leading-hyphen-public leading-hyphen-private public-nested private-flat"
 for rule in $TENANT_RED; do
   new_case "red-${rule}"
   python3 "${HARNESS_DIR}/fixtures.py" tenant "$rule" >"$CASE/tenant.json"
@@ -527,6 +527,88 @@ cp "$FRAGMENT" "$CASE/before.yaml"
 rc="$(pull_rc)"
 [ "$rc" = "0" ] && cmp -s "$FRAGMENT" "$CASE/before.yaml" && grep -q "over 65536 bytes" "$CASE/stderr.log" \
   && ok "tenant red rule: oversize-body" || bad "tenant red rule: oversize-body"
+
+# The future-stamp refusal names the stamp and the lead (#331, the 2026-12-19
+# page): "generated_at is in the future" is the same sentence at six seconds and
+# at ninety-six years, and the page that reached the operator carried no number
+# at all while the producer's clock read 2122. The sentence is the diagnosis, so
+# it is pinned: the stamp as the producer wrote it, the lead in one readable
+# unit, and the allowance it crossed.
+new_case red-future-generated-at-names-the-stamp
+python3 "${HARNESS_DIR}/fixtures.py" tenant future-generated-at-2122 >"$CASE/tenant.json"
+seed_once
+cp "$FRAGMENT" "$CASE/before.yaml"
+rc="$(pull_rc)"
+[ "$rc" = "0" ] && cmp -s "$FRAGMENT" "$CASE/before.yaml" \
+  && ok "future stamp: refused fail-closed (last-known-good held)" \
+  || bad "future stamp: refused fail-closed (rc=$rc)"
+has "future stamp: the refusal names the stamp itself" "$(cat "$CASE/stderr.log")" \
+  "generated_at is in the future: 2122-02-10T03:00:00Z leads this clock by "
+has "future stamp: the refusal names the allowance" "$(cat "$CASE/stderr.log")" \
+  "past the 300s allowance"
+has "future stamp: the refusal says whose clock is wrong" "$(cat "$CASE/stderr.log")" \
+  "the producer's clock is wrong, not the document"
+
+# The allowance itself, pinned from both sides against the run's own clock (a
+# fixture cannot carry "six minutes ahead of whenever this runs"). Inside it a
+# fast clock is not a document fault; past it the document is refused, and the
+# boundary is what makes the sentence above checkable rather than decorative.
+new_case future-within-allowance
+python3 - "$CASE/tenant.json" <<'PY'
+import datetime
+import json
+import sys
+now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=60)
+doc = {"version": 1, "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "tenant": "pier",
+       "note": "a clock one minute fast",
+       "endpoints": [{"name": "blog", "url": "https://blog-pier.piercloud.site", "alerts": True, "type": "public"}]}
+open(sys.argv[1], "w").write(json.dumps(doc))
+PY
+seed_once
+rc="$(pull_rc)"
+is "allowance: a stamp 60 s ahead is accepted" "0" "$rc"
+lacks "allowance: 60 s ahead counts no failure" "$(cat "$CASE/stderr.log")" "tenant manifest failure"
+
+new_case future-past-allowance
+python3 - "$CASE/tenant.json" <<'PY'
+import datetime
+import json
+import sys
+now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=5400)
+doc = {"version": 1, "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "tenant": "pier",
+       "note": "a clock ninety minutes fast",
+       "endpoints": [{"name": "blog", "url": "https://blog-pier.piercloud.site", "alerts": True, "type": "public"}]}
+open(sys.argv[1], "w").write(json.dumps(doc))
+PY
+seed_once
+cp "$FRAGMENT" "$CASE/before.yaml"
+rc="$(pull_rc)"
+[ "$rc" = "0" ] && cmp -s "$FRAGMENT" "$CASE/before.yaml" \
+  && ok "allowance: a stamp 90 min ahead is refused, fail-closed" \
+  || bad "allowance: a stamp 90 min ahead is refused (rc=$rc)"
+has "allowance: 90 min ahead reads as 1h" "$(cat "$CASE/stderr.log")" "leads this clock by 1h "
+
+new_case future-days-ahead
+python3 - "$CASE/tenant.json" <<'PY'
+import datetime
+import json
+import sys
+# Three and a half days, not three: the lead is measured against the run's own
+# clock, so an exact unit boundary would read as the unit below it (259199 s is
+# "2d (259199s)"). Every fixture here stays inside its unit on purpose.
+now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3, hours=12)
+doc = {"version": 1, "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "tenant": "pier",
+       "note": "a clock three and a half days fast",
+       "endpoints": [{"name": "blog", "url": "https://blog-pier.piercloud.site", "alerts": True, "type": "public"}]}
+open(sys.argv[1], "w").write(json.dumps(doc))
+PY
+seed_once
+cp "$FRAGMENT" "$CASE/before.yaml"
+rc="$(pull_rc)"
+[ "$rc" = "0" ] && cmp -s "$FRAGMENT" "$CASE/before.yaml" \
+  && ok "allowance: a stamp 3 days ahead is refused, fail-closed" \
+  || bad "allowance: a stamp 3 days ahead is refused (rc=$rc)"
+has "allowance: 3 days ahead reads as 3d" "$(cat "$CASE/stderr.log")" "leads this clock by 3d "
 
 # SSRF resolution guard: an allowlisted host resolving to a private address
 new_case red-private-resolution
