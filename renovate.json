@@ -21,6 +21,18 @@
     },
     {
       "customType": "regex",
+      "description": "The bind-e2e proof's Caddy release: tests/bind-e2e/run-bind-e2e.sh downloads the upstream release asset and holds it to a SHA-512 committed on the line below the version, so the bot opens the bump and a lane refreshes the digest in the same PR -- the proof refuses an asset its comment does not match (sha512sum -c in the same script). The marker names the datasource and the depName, so nothing is guessed; the release tag carries a leading v and the pin does not, so extractVersion drops it.",
+      "managerFilePatterns": [
+        "/^tests/bind-e2e/run-bind-e2e\\.sh$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\nCADDY_VERSION=\"(?<currentValue>[^\"]+)\""
+      ],
+      "versioningTemplate": "semver-coerced",
+      "extractVersionTemplate": "^v?(?<version>\\d+\\.\\d+\\.\\d+)$"
+    },
+    {
+      "customType": "regex",
       "description": "OpenTofu CLI version pinned in .opentofu-version",
       "managerFilePatterns": [
         "/^\\.opentofu-version$/"
