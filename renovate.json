@@ -9,14 +9,13 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Gatus and Caddy docker images pinned in the provisioning script",
+      "description": "Gatus and Caddy docker images pinned in the provisioning script. The marker names the datasource and the depName, so the manager no longer carries a datasourceTemplate of its own: the census refuses a template beside a capture (pc-renovate #208), and here it was true only by accident -- a marker that said anything else would have been silently overruled.",
       "managerFilePatterns": [
         "/^scripts/010-provision\\.sh$/"
       ],
       "matchStrings": [
         "# renovate: depName=(?<depName>\\S+) datasource=(?<datasource>\\S+)\\s*\\n\\s*[A-Z_]+=\"[^\"\\s]+:(?<currentValue>[^\\s\"]+)\""
       ],
-      "datasourceTemplate": "docker",
       "versioningTemplate": "docker"
     },
     {
