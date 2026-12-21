@@ -30,6 +30,11 @@ GATE_HTTP_PORT="${GATE_HTTP_PORT:-18084}"
 GATE_STUB_PORT="${GATE_STUB_PORT:-18085}"
 AOP_SNI="prodprobe.status.piercloud.net"
 TENANT_USER="${TENANT_USER:-citest}"
+# The Caddy release this proof downloads, and the SHA-512 of that exact release
+# asset on the next line: the bot moves the version (this marker is what a manager
+# reads) and a lane refreshes the digest in the same PR -- a bump that leaves the
+# digest behind fails `sha512sum -c` below and refuses the run.
+# renovate: datasource=github-releases depName=caddyserver/caddy
 CADDY_VERSION="2.11.4"
 CADDY_TGZ="caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
 CADDY_URL="https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/${CADDY_TGZ}"
