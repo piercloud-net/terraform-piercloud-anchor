@@ -437,12 +437,26 @@ seed_once
 rc="$(pull_rc)"
 is "valid manifests: pull exits 0" "0" "$rc"
 if cmp -s "$FRAGMENT" "$GOLDEN"; then ok "valid manifests: exact golden fragment bytes"; else bad "valid manifests: fragment differs from the golden"; diff -u "$GOLDEN" "$FRAGMENT" | head -20 || true; fi
-is "valid manifests: row count" "5" "$(grep -c '^  - name:' "$FRAGMENT")"
+is "valid manifests: row count" "6" "$(grep -c '^  - name:' "$FRAGMENT")"
 is "every rendered row carries ignore-redirect" \
   "$(grep -c '^  - name:' "$FRAGMENT")" "$(grep -c '^      ignore-redirect: true$' "$FRAGMENT")"
 has "golden carries the seeded platform row" "$(cat "$FRAGMENT")" "  - name: platform"
 has "golden carries the slice row" "$(cat "$FRAGMENT")" "  - name: your piercloud"
 has "golden carries the private gate row" "$(cat "$FRAGMENT")" "  - name: private (gate)"
+# The name the tenant opens, graded against PUBLIC roots (lane cert-gatus-row,
+# 2026-12-21). On 2026-12-20 this row would have been the only red one on pier's
+# page: `your piercloud` answered 200 from Cloudflare's edge for six hours while
+# home.pier was served by the slice's own CA, which a stock trust store refuses
+# ("unable to get local issuer certificate", curl's ssl_verify_result=20).
+has "the name the tenant opens is graded" "$(cat "$FRAGMENT")" "  - name: your piercloud (public chain)"
+has "it probes home.<alias>, not the edge landing" "$(cat "$FRAGMENT")" "    url: https://home.pier.piercloud.net/"
+has "it grades the 302 itself and never follows it" "$(cat "$FRAGMENT")" '      - "[STATUS] == 302"'
+has "a redirect ALONE is not a pass: the body must be the slice's own authorize URL" \
+  "$(cat "$FRAGMENT")" '      - "[BODY] == pat(*id.pier.piercloud.net/authorize*)"'
+case "$(cat "$FRAGMENT")" in
+  *insecure*) bad "no row disables TLS verification (the public roots are the grade)" ;;
+  *) ok "no row disables TLS verification (the public roots are the grade)" ;;
+esac
 has "golden carries the platform host row" "$(cat "$FRAGMENT")" "  - name: host-01"
 has "golden carries the tenant row" "$(cat "$FRAGMENT")" "  - name: blog"
 has "golden carries the alias group" "$(cat "$FRAGMENT")" "    group: pier"

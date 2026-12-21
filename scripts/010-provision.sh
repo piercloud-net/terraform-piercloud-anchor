@@ -3054,6 +3054,62 @@ PUBLIC_EDGE_CONDITIONS = (
     "[BODY].component.status == any(operational, under_maintenance, degraded_performance)",
 )
 
+# THE ROW THAT GRADES THE NAME THE TENANT OPENS (lane cert-gatus-row, 2026-12-21).
+#
+# WHY. Every row this anchor drew until now graded a name whose TLS is not the
+# slice's: `your piercloud` probes https://meta-<alias>.piercloud.site/healthz, a
+# `.site` landing BEHIND Cloudflare, so the edge answers 200 whatever the slice is
+# serving. On 2026-12-20 that row stayed green from 08:44Z to 23:33Z while
+# home.pier.piercloud.net was served by a certificate the SLICE'S OWN CA signed (the
+# public CA had refused 13 orders at order time, duplicate-certificate limit): a
+# device that does not trust that root could not load the name at all, and the two
+# measurements are one curl apart -- home.pier with the stock trust store:
+# ssl_verify_result=20, "unable to get local issuer certificate";
+# meta-pier.piercloud.site/healthz: 200, verify=0.
+#
+# WHAT IT GRADES. The name the tenant opens, with the STOCK trust store: no
+# endpoint here sets client.insecure, and this one must never, so a chain only the
+# slice's own CA can vouch for is a RED row rather than a page that says "fine".
+# Nothing else about the transport is assumed: the URL is the one the tenant
+# types, so whatever serves it is what gets graded.
+#
+# AND A REDIRECT IS NOT A PASS. home.<alias> is behind the slice's gate, so an
+# unauthenticated probe is a 302 whose Location is the slice's own IdP. A row that
+# graded `[STATUS] == 200` would be red on a healthy slice; a row that FOLLOWED the
+# redirect would grade the IdP, not the name. So the condition is the pair: the
+# status IS 302 AND the body IS this slice's authorize URL (`pat()`). A bare 302
+# anywhere else, a captive portal, a Cloudflare challenge page, or a landing that
+# answers 200 all fail it -- a redirect alone buys nothing.
+HOME_CHAIN_NAME = "your piercloud (public chain)"
+
+
+def home_chain_row(name):
+    """Is this row the public-chain row, with or without the testing label?"""
+    return name in (HOME_CHAIN_NAME, HOME_CHAIN_NAME + TESTING_SUFFIX)
+
+
+def home_chain_alias(url):
+    """The alias a home-chain row names, or None if that url is not its shape.
+
+    The grammar below derives the expected conditions from the url the row
+    carries, so a drifted target and the conditions that grade it cannot move
+    apart: the pair is one claim.
+    """
+    head, tail = "https://home.", ".piercloud.net/"
+    if url.startswith(head) and url.endswith(tail):
+        alias = url[len(head):-len(tail)]
+        if NAME_RE.match(alias):
+            return alias
+    return None
+
+
+def home_chain_conditions(alias):
+    """The (status, body) pair a healthy home.<alias> answers an unauthenticated
+    probe with. Two conditions, both required: see the block above."""
+    return ("[STATUS] == 302",
+            "[BODY] == pat(*id.%s.piercloud.net/authorize*)" % alias)
+
+
 
 # ---------------------------------------------------------------------------
 # page-wide severity: the Cloudflare announcement file (owner call "yes C")
@@ -3670,7 +3726,7 @@ def row_conditions(name):
     return PUBLIC_EDGE_CONDITIONS if name == "public edge" else ("[STATUS] == 200",)
 
 
-def render_row(name, group, url, alerting, alert_class=5):
+def render_row(name, group, url, alerting, alert_class=5, conditions=None):
     out = [
         "  - name: %s" % name,
         "    group: %s" % group,
@@ -3678,7 +3734,7 @@ def render_row(name, group, url, alerting, alert_class=5):
         "    interval: %s" % row_interval(name),
         "    conditions:",
     ]
-    for condition in row_conditions(name):
+    for condition in (row_conditions(name) if conditions is None else conditions):
         out.append('      - "%s"' % condition)
     out.extend([
         "    client:",
@@ -3756,6 +3812,13 @@ def render_fragment(alias, role, alerting, platform_entries, tenant_entries, sco
         return FRAGMENT_HEADER + "endpoints:\n" + "\n".join(rows) + "\n"
     rows.append(render_row("your piercloud" + suffix, alias,
                            "https://meta-%s.piercloud.site/healthz" % alias, tenant_alerting))
+    # The name the tenant OPENS, graded on its own certificate: the row above answers
+    # from Cloudflare's edge whatever the slice serves, so 0.3.178009's private-CA
+    # leaf on home.pier was green for six hours. HOME_CHAIN_CONDITIONS carries why a
+    # redirect alone is not a pass.
+    rows.append(render_row(HOME_CHAIN_NAME + suffix, alias,
+                           "https://home.%s.piercloud.net/" % alias, tenant_alerting,
+                           conditions=home_chain_conditions(alias)))
     rows.append(render_row("private (gate)" + suffix, alias,
                            "https://teleport.%s.piercloud.net/web/login" % alias, tenant_alerting))
     # D13 `shared (gate)`: derived from the manifest's `type` field — one gate
@@ -3850,7 +3913,20 @@ def verify_fragment_text(text):
                 # The conditions are the row's claim, in order: a row that
                 # gains, loses or reorders one is refused here, so the
                 # renderer and this grammar stay one contract.
-                wanted = ['      - "%s"' % condition for condition in row_conditions(name)]
+                wanted_conditions = row_conditions(name)
+                if home_chain_row(name):
+                    # The one row that grades the name the tenant OPENS: its target
+                    # is that name and nothing else, and its conditions are derived
+                    # from the alias in the target (home_chain_alias), so "probes
+                    # home.<alias> against public roots, and a redirect alone is not
+                    # a pass" cannot be edited into a weaker claim by one line.
+                    seen = home_chain_alias(fields["url"] or "")
+                    if seen is None:
+                        raise FragmentError(
+                            "row %r can only target https://home.<alias>.piercloud.net/"
+                            % name)
+                    wanted_conditions = home_chain_conditions(seen)
+                wanted = ['      - "%s"' % condition for condition in wanted_conditions]
                 if lines[index + 1:index + 1 + len(wanted)] != wanted:
                     raise FragmentError("row %r has a non-canonical condition" % name)
                 index += len(wanted)
@@ -3885,7 +3961,9 @@ def verify_fragment_text(text):
                 # and its own class-5 stanza refused.
                 bare = name[:-len(TESTING_SUFFIX)] if name.endswith(TESTING_SUFFIX) else name
                 is_class5_row = (
-                    bare in ("platform", "your piercloud", "private (gate)", "shared (gate)")
+                    home_chain_row(name)
+                    or bare in ("platform", "your piercloud",
+                                "private (gate)", "shared (gate)")
                     or fields["group"] == "platform"
                 )
                 if is_class5_row and stanza_class != 5:
