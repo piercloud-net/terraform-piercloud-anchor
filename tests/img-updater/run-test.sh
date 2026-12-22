@@ -730,8 +730,11 @@ suite_token() {
   is "token: token file is 0600" "600" "$(stat -c %a "$d/sub/token" 2>/dev/null)"
   is "token: token dir is 0700" "700" "$(stat -c %a "$d/sub" 2>/dev/null)"
   has "token: external rows rendered with the 24 h heartbeat" "$out" "      interval: 24h"
-  has "token: caddy row rendered" "$out" "  - name: caddy updates"
-  has "token: gatus row rendered" "$out" "  - name: gatus updates"
+  # Row names render as QUOTED YAML scalars (#315/#317), through img_gatus_item's
+  # gatus_name_scalar; an unquoted needle here would look for bytes the render
+  # never writes.
+  has "token: caddy row rendered" "$out" '  - name: "caddy updates"'
+  has "token: gatus row rendered" "$out" '  - name: "gatus updates"'
   has "token: rows carry the box token" "$out" "    token: \"$(cat "$d/sub/token" 2>/dev/null)\""
   lacks "token: the add call prints nothing" "$( ( IMG_TOKEN_FILE="$d/sub/t2"; . "$WORK/lib.sh"; img_status_items_add ) 2>&1 )" "token"
   has "token: alert once per failure, no resolve push" "$out" "        send-on-resolved: false"

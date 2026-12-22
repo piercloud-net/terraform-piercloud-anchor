@@ -228,6 +228,8 @@ jobs:
           REPO_SCOPE_TENANT_CUSTOMER_NUMBER: ${{ secrets.TENANT_CUSTOMER_NUMBER != '' }}
           REPO_SCOPE_ANCHOR_ROLE: ${{ vars.ANCHOR_ROLE != '' }}
           REPO_SCOPE_STATUS_PULLER: ${{ vars.STATUS_PULLER != '' }}
+          REPO_SCOPE_SLICE_BOUND: ${{ vars.SLICE_BOUND != '' }}
+          REPO_SCOPE_SLICE_TESTING: ${{ vars.SLICE_TESTING != '' }}
           REPO_SCOPE_ORIGIN_CA_CERT_PEM: ${{ vars.ORIGIN_CA_CERT_PEM != '' }}
           REPO_SCOPE_RECORDING_WITNESS_RENOTIFY_SECONDS: ${{ vars.RECORDING_WITNESS_RENOTIFY_SECONDS != '' }}
           REPO_SCOPE_RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS: ${{ vars.RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS != '' }}
@@ -235,6 +237,7 @@ jobs:
           REPO_SCOPE_RECORDING_WITNESS_ACK_IDENTITIES: ${{ vars.RECORDING_WITNESS_ACK_IDENTITIES != '' }}
           REPO_SCOPE_RECORDING_WITNESS_COLD_START_SECONDS: ${{ vars.RECORDING_WITNESS_COLD_START_SECONDS != '' }}
           REPO_SCOPE_RECORDING_WITNESS_SWEEP_SECONDS: ${{ vars.RECORDING_WITNESS_SWEEP_SECONDS != '' }}
+          REPO_SCOPE_RECORDING_WITNESS_PAUSED: ${{ vars.RECORDING_WITNESS_PAUSED != '' }}
           REPO_SCOPE_OS_AUTO_UPDATES: ${{ vars.OS_AUTO_UPDATES != '' }}
           REPO_SCOPE_OS_AUTO_REBOOT_TIME: ${{ vars.OS_AUTO_REBOOT_TIME != '' }}
           REPO_SCOPE_IMG_AUTO_UPDATES: ${{ vars.IMG_AUTO_UPDATES != '' }}
@@ -273,6 +276,44 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      - name: Dev-tip preflight (a managed mutating run deploys only the origin/dev or origin/main tip)
+        env:
+          HEAD_SHA: ${{ github.sha }}
+          TENANT_INPUT: ${{ inputs.tenant }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          # No step-level if: in the banner job (the operator-plane pin) - the
+          # scope test is here, where a skipped step cannot hide it.
+          # Every mutating mode is in scope, managed or not (#299 review F4):
+          # update-ip and destroy do not require a tenant, so a tenant test
+          # here would let them run at any commit.
+          if [ "${MODE:-}" = check ]; then
+            echo "Dev-tip preflight not applicable (mode=check mutates nothing)."
+            exit 0
+          fi
+          : "${TENANT_INPUT:=}"
+          # #299 (owner ruling 2026-12-15): an anchor converges from a tip only,
+          # the same rule as pc-host's converge --expected-sha. The ref a mutating
+          # run is dispatched at must point at the origin/dev tip or the
+          # origin/main tip as of now, so a stale tag, a branch commit or a
+          # superseded release cannot reach the box. Refusing here, in the
+          # ungated banner job, costs no reviewer tap and no device card.
+          dev="$(git rev-parse --verify -q 'refs/remotes/origin/dev^{commit}' || true)"
+          main="$(git rev-parse --verify -q 'refs/remotes/origin/main^{commit}' || true)"
+          if [ -z "$main" ]; then
+            echo "::error::no refs/remotes/origin/main in this checkout - cannot prove the dispatched commit is a tip; refusing."
+            exit 1
+          fi
+          if [ "$HEAD_SHA" = "$dev" ]; then
+            echo "Dev-tip preflight ok: $HEAD_SHA is the origin/dev tip."
+          elif [ "$HEAD_SHA" = "$main" ]; then
+            echo "Dev-tip preflight ok: $HEAD_SHA is the origin/main tip."
+          else
+            echo "::error::the dispatched commit $HEAD_SHA is neither the origin/dev tip (${dev:-none}) nor the origin/main tip ($main). Cut the tag at the tip and re-dispatch; refusing before any gate or device card."
+            exit 1
+          fi
 
       - name: Approval card — head SHA + compare link + workflow/run-code file count
         id: banner
@@ -1336,6 +1377,16 @@ jobs:
           # unset: it lives on the anchor's environment too, never at
           # repository level (the banner refuses a managed dispatch then).
           STATUS_PULLER: ${{ vars.STATUS_PULLER }}
+          # Which slice this anchor may say anything about (owner ruling
+          # 2026-12-18): SLICE_BOUND names the slice explicitly bound to it,
+          # SLICE_TESTING names an explicit "unbound, testing" exception whose
+          # rows are labelled "(testing, not bound)" and page exactly like a
+          # bound slice's (owner 2026-12-19, t862: "why don't we get paged? we
+          # should" - the label is the scope's only effect). Neither
+          # unset = the anchor reads no slice manifest and draws no tenant row.
+          # Both are the tenant alias the slice serves; one anchor declares one.
+          SLICE_BOUND: ${{ vars.SLICE_BOUND }}
+          SLICE_TESTING: ${{ vars.SLICE_TESTING }}
           # Unattended OS security updates (#51, docs/updaters.md): VARIABLES
           # (the anchor's environment on a managed run). OS_AUTO_UPDATES unset
           # = on, `off` = actively disabled; OS_AUTO_REBOOT_TIME = HH:MM UTC in
@@ -1399,6 +1450,11 @@ jobs:
           RECORDING_WITNESS_ACK_IDENTITIES: ${{ vars.RECORDING_WITNESS_ACK_IDENTITIES }}
           RECORDING_WITNESS_COLD_START_SECONDS: ${{ vars.RECORDING_WITNESS_COLD_START_SECONDS }}
           RECORDING_WITNESS_SWEEP_SECONDS: ${{ vars.RECORDING_WITNESS_SWEEP_SECONDS }}
+          # The recorded pause (#299): 1 = the witness stays installed with its
+          # timer disabled and a visible "recording witness paused
+          # (un-runnable - see issue 296)" row that says why; unset = it runs.
+          # Deleting the variable and re-applying resumes it.
+          RECORDING_WITNESS_PAUSED: ${{ vars.RECORDING_WITNESS_PAUSED }}
           THUMBPRINT_FILE: thumbprint.txt
         run: |
           set -euo pipefail

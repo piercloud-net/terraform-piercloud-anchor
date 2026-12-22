@@ -38,7 +38,20 @@
 #       a remote manifest declaring file:// is red);
 #   (k) install/disable: 0755 script, 0600 env, seeded fragment, hardened
 #       units with flock + jitter, and disable removes the artifacts;
-#   (l) no secret (NTFY_TOKEN) is ever logged.
+#   (l) no secret (NTFY_TOKEN) is ever logged;
+#   (n) the Cloudflare banner (owner 2026-12-18: "yes C"): Gatus has no third
+#       endpoint state, so the component's severity rides the page-wide
+#       announcements banner in a config-dir file the puller owns - warning for
+#       degraded_performance, outage for partial/major_outage, cleared when the
+#       component is operational AND cleared (never stale) when the document is
+#       unreadable, malformed, about another component or an unrecognised
+#       status; the timestamp is the first observation so an unchanged banner
+#       is byte-identical; third-party text is squeezed into a charset (no
+#       quote, $, backslash, markdown/HTML punctuation); the file's strict
+#       grammar refuses everything the renderer would not have written; a
+#       config.yaml that owns announcements is not fought over; and the path is
+#       refused outside Gatus's config directory. The row accepts
+#       degraded_performance as up, so red there is a real outage.
 set -euo pipefail
 
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -62,7 +75,7 @@ command -v python3 >/dev/null 2>&1 || { printf 'FAIL python3 is required\n'; exi
 
 pass=0
 fail=0
-MIN_CHECKS=269
+MIN_CHECKS=415
 ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
 is()  { # $1 label, $2 expected, $3 actual
@@ -138,11 +151,32 @@ lacks "module renders no row against our own edge" "$(cat "${WORK}/module.py")" 
 lacks "module's row target is not our edge" "$(cat "${WORK}/module.py")" 'PUBLIC_EDGE_URL = "https://edge'
 has "module grades the component body, not only the status" "$(cat "${WORK}/module.py")" 'PUBLIC_EDGE_CONDITIONS = ('
 has "module grades the document's component IDENTITY in the body" "$(cat "${WORK}/module.py")" '    "[BODY].component.id == %s" % PUBLIC_EDGE_COMPONENT,'
-has "module accepts operational" "$(cat "${WORK}/module.py")" '    "[BODY].component.status == any(operational, under_maintenance)",'
+has "module accepts operational" "$(cat "${WORK}/module.py")" 'any(operational, under_maintenance, degraded_performance)'
 has "module's grammar pins the row's url to that target" "$(cat "${WORK}/module.py")" "if name == \"public edge\" and fields[\"url\"] != PUBLIC_EDGE_URL:"
 has "module polls the third party every 300 s" "$(cat "${WORK}/module.py")" 'PUBLIC_EDGE_INTERVAL = "300s"'
 has "module renders the row monitor-only" "$(cat "${WORK}/module.py")" 'rows.append(render_row("public edge", "platform", entry["url"], False))'
-has "module derives the shared gate login path" "$(cat "${WORK}/module.py")" "https://id.%s.piercloud.net/login"
+# (option C, owner 2026-12-18: "yes C") Gatus has no non-binary endpoint
+# state, so Cloudflare's severity rides the page-wide announcements banner: the
+# puller owns a SECOND config-dir file, derives the incident title + link from
+# Statuspage, and clears rather than leaving a stale claim. The row accepts
+# degraded_performance as UP (asserted above) so red means an outage.
+MODULE_TEXT="$(cat "${WORK}/module.py")"
+has "module names the puller-owned announcements env" "$MODULE_TEXT" "GATUS_PULL_ANNOUNCE"
+has "module pins the incidents document under the status page" "$MODULE_TEXT" 'PUBLIC_EDGE_INCIDENTS_URL = PUBLIC_EDGE_STATUS_PAGE + "api/v2/incidents/unresolved.json"'
+has "module splits Statuspage's closed set into green/amber/red" "$MODULE_TEXT" 'PUBLIC_EDGE_AMBER = frozenset(("degraded_performance",))'
+has "module reddens the row only on a real outage" "$MODULE_TEXT" 'PUBLIC_EDGE_RED = frozenset(("partial_outage", "major_outage"))'
+has "module reads the pinned component document" "$MODULE_TEXT" "def cloudflare_component"
+has "module requires the incident to name OUR component" "$MODULE_TEXT" 'entry.get("id") == PUBLIC_EDGE_COMPONENT'
+has "module squeezes third-party text into a charset" "$MODULE_TEXT" "def _safe_third_party_text"
+has "module keeps the link when the title is long" "$MODULE_TEXT" "def _announcement_message"
+has "module renders the banner file" "$MODULE_TEXT" "def render_announcements"
+has "module has a strict grammar for that file" "$MODULE_TEXT" "def verify_announcements_text"
+has "module keeps the banner timestamp stable across runs" "$MODULE_TEXT" '"announce_since"'
+has "module clears the banner instead of keeping a stale one" "$MODULE_TEXT" 'state.pop("announce_hash", None)'
+has "module writes the banner only on a change" "$MODULE_TEXT" "if read_text(cfg.announce) != candidate:"
+has "module never fights a config.yaml that owns announcements" "$MODULE_TEXT" "def config_declares_announcements"
+has "module keeps the banner path beside the config" "$MODULE_TEXT" '"the announcements path must sit in Gatus'
+has "module derives the shared gate login path" "$MODULE_TEXT" "https://id.%s.piercloud.net/login"
 has "module requires the site class" "$(cat "${WORK}/module.py")" "type must be one of: public, shared, private"
 has "module cross-checks the class namespace" "$(cat "${WORK}/module.py")" "type public requires a <site>-<alias>.piercloud.site url"
 lacks "no --max-redirs value other than 0" "$(cat "${WORK}/module.py")" '"--max-redirs", "10"'
@@ -269,7 +303,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the client stopped at its body cap (huge mode)
 
     def do_GET(self):
         if not self.path.startswith("/api/"):
@@ -285,10 +322,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if mode == "empty":
             self._send(200, b"[]")
             return
+        with open(os.path.join(work, "status.lastpath"), "w", encoding="utf-8") as handle:
+            handle.write(self.path)
         rows = rows_from_fragment()
         if mode.startswith("drop:"):
             drop = mode.split(":", 1)[1]
             rows = [row for row in rows if row["name"] != drop]
+        # heavy: Gatus's 50 results per endpoint (~90 KiB for these rows),
+        # one result when the query pages them (pageSize=1, #299).
+        # huge: over the 1 MiB statuses cap even at one result per endpoint.
+        if mode in ("heavy", "huge"):
+            one = "pageSize=1" in self.path
+            pad = "x" * (1100000 if mode == "huge" else 1000)
+            for row in rows:
+                row["results"] = [{"success": True, "pad": pad}] * (1 if one else 50)
         self._send(200, json.dumps(rows).encode("utf-8"))
 
     def do_POST(self):
@@ -300,7 +347,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "yes" if self.headers.get("Authorization") else "no",
             )).encode("utf-8"))
             handle.write(body + b"\n---\n")
-        self._send(200, b"")
+        # ntfy.code: the answer ntfy gives (default 200); a refused push is
+        # still logged above as an attempt.
+        try:
+            code = int(open(os.path.join(work, "ntfy.code"), "r", encoding="utf-8").read().strip())
+        except (OSError, ValueError):
+            code = 200
+        self._send(code, b"")
 
 
 server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
@@ -324,15 +377,22 @@ new_case() {
   rm -rf "$CASE"
   mkdir -p "$CASE/curl"
   FRAGMENT="$CASE/tenant-endpoints.yaml"
+  ANNOUNCE="$CASE/announcements.yaml"
   STATE="$CASE/gatus-pull.state"
   CONFIG="$CASE/config.yaml"
   printf 'endpoints:\n' >"$CONFIG"
   {
     printf 'GATUS_PULL_ALIAS=pier\n'
     printf 'GATUS_PULL_ROLE=operator\n'
+    # The bound slice (owner ruling 2026-12-18): every case below is an anchor
+    # whose slice is explicitly bound to it unless it says otherwise, so the
+    # golden bytes and every red-rule case keep meaning what they meant. The
+    # scope cases at the end clear or move this line.
+    printf 'GATUS_PULL_BOUND_SLICE=pier\n'
     printf 'GATUS_PULL_TENANT_URL=file://%s/tenant.json\n' "$CASE"
     printf 'GATUS_PULL_PLATFORM_URL=file://%s/platform.json\n' "$CASE"
     printf 'GATUS_PULL_FRAGMENT=%s\n' "$FRAGMENT"
+    printf 'GATUS_PULL_ANNOUNCE=%s\n' "$ANNOUNCE"
     printf 'GATUS_PULL_CONFIG=%s\n' "$CONFIG"
     printf 'GATUS_PULL_STATE=%s\n' "$STATE"
     printf 'GATUS_PULL_STATUS_URL=http://127.0.0.1:%s/api/v1/endpoints/statuses\n' "$PORT"
@@ -377,12 +437,26 @@ seed_once
 rc="$(pull_rc)"
 is "valid manifests: pull exits 0" "0" "$rc"
 if cmp -s "$FRAGMENT" "$GOLDEN"; then ok "valid manifests: exact golden fragment bytes"; else bad "valid manifests: fragment differs from the golden"; diff -u "$GOLDEN" "$FRAGMENT" | head -20 || true; fi
-is "valid manifests: row count" "5" "$(grep -c '^  - name:' "$FRAGMENT")"
+is "valid manifests: row count" "6" "$(grep -c '^  - name:' "$FRAGMENT")"
 is "every rendered row carries ignore-redirect" \
   "$(grep -c '^  - name:' "$FRAGMENT")" "$(grep -c '^      ignore-redirect: true$' "$FRAGMENT")"
 has "golden carries the seeded platform row" "$(cat "$FRAGMENT")" "  - name: platform"
 has "golden carries the slice row" "$(cat "$FRAGMENT")" "  - name: your piercloud"
 has "golden carries the private gate row" "$(cat "$FRAGMENT")" "  - name: private (gate)"
+# The name the tenant opens, graded against PUBLIC roots (lane cert-gatus-row,
+# 2026-12-21). On 2026-12-20 this row would have been the only red one on pier's
+# page: `your piercloud` answered 200 from Cloudflare's edge for six hours while
+# home.pier was served by the slice's own CA, which a stock trust store refuses
+# ("unable to get local issuer certificate", curl's ssl_verify_result=20).
+has "the name the tenant opens is graded" "$(cat "$FRAGMENT")" "  - name: your piercloud (public chain)"
+has "it probes home.<alias>, not the edge landing" "$(cat "$FRAGMENT")" "    url: https://home.pier.piercloud.net/"
+has "it grades the 302 itself and never follows it" "$(cat "$FRAGMENT")" '      - "[STATUS] == 302"'
+has "a redirect ALONE is not a pass: the body must be the slice's own authorize URL" \
+  "$(cat "$FRAGMENT")" '      - "[BODY] == pat(*id.pier.piercloud.net/authorize*)"'
+case "$(cat "$FRAGMENT")" in
+  *insecure*) bad "no row disables TLS verification (the public roots are the grade)" ;;
+  *) ok "no row disables TLS verification (the public roots are the grade)" ;;
+esac
 has "golden carries the platform host row" "$(cat "$FRAGMENT")" "  - name: host-01"
 has "golden carries the tenant row" "$(cat "$FRAGMENT")" "  - name: blog"
 has "golden carries the alias group" "$(cat "$FRAGMENT")" "    group: pier"
@@ -398,6 +472,14 @@ row_block() { awk -v n="$1" '$0 == "  - name: " n { f=1 } f && /^  - name: / && 
 # (lens 292 r1 functional F1: an alerting revert makes the grammar refuse the
 # row, the fragment is held at the seed, and a bare `lacks` on an empty block
 # passes on nothing). This asserts presence first, then the absence.
+has_row() { # $1 label, $2 row name, $3 needle - the mirror of lacks_row
+  local block; block="$(row_block "$2")"
+  case "$block" in
+    "  - name: $2"*) ;;
+    *) bad "$1 (no '$2' row in the fragment: the presence would be vacuous)"; return ;;
+  esac
+  case "$block" in *"$3"*) ok "$1" ;; *) bad "$1 (missing: $3)" ;; esac
+}
 lacks_row() { # $1 label, $2 row name, $3 needle
   local block; block="$(row_block "$2")"
   case "$block" in
@@ -428,7 +510,7 @@ has "--state prints the rendered hash" "$(cat "$CASE/stdout.log")$(cat "$CASE/st
 has "--state prints last_success" "$(cat "$CASE/stdout.log")$(cat "$CASE/stderr.log")" "last_success"
 
 # ---- (c) tenant validation red rules --------------------------------------
-TENANT_RED="http-scheme port userinfo foreign-suffix ip-literal dollar control-char space quote backslash query fragment oversize-url too-many reserved-platform reserved-home reserved-slice reserved-host duplicate uppercase-name non-bool-alerts bad-version wrong-tenant future-generated-at bad-generated-at empty-list disabled-with-entries unknown-top-field unknown-entry-field endpoint-not-object endpoints-not-list file-scheme nested-three-labels deep-public missing-type bad-type-value bad-type-case bad-type-bool bad-type-object bad-type-list leading-hyphen-public leading-hyphen-private public-nested private-flat"
+TENANT_RED="http-scheme port userinfo foreign-suffix ip-literal dollar control-char space quote backslash query fragment oversize-url too-many reserved-platform reserved-home reserved-slice reserved-host duplicate uppercase-name non-bool-alerts bad-version wrong-tenant future-generated-at future-generated-at-2122 bad-generated-at empty-list disabled-with-entries unknown-top-field unknown-entry-field endpoint-not-object endpoints-not-list file-scheme nested-three-labels deep-public missing-type bad-type-value bad-type-case bad-type-bool bad-type-object bad-type-list leading-hyphen-public leading-hyphen-private public-nested private-flat"
 for rule in $TENANT_RED; do
   new_case "red-${rule}"
   python3 "${HARNESS_DIR}/fixtures.py" tenant "$rule" >"$CASE/tenant.json"
@@ -459,6 +541,88 @@ cp "$FRAGMENT" "$CASE/before.yaml"
 rc="$(pull_rc)"
 [ "$rc" = "0" ] && cmp -s "$FRAGMENT" "$CASE/before.yaml" && grep -q "over 65536 bytes" "$CASE/stderr.log" \
   && ok "tenant red rule: oversize-body" || bad "tenant red rule: oversize-body"
+
+# The future-stamp refusal names the stamp and the lead (#331, the 2026-12-19
+# page): "generated_at is in the future" is the same sentence at six seconds and
+# at ninety-six years, and the page that reached the operator carried no number
+# at all while the producer's clock read 2122. The sentence is the diagnosis, so
+# it is pinned: the stamp as the producer wrote it, the lead in one readable
+# unit, and the allowance it crossed.
+new_case red-future-generated-at-names-the-stamp
+python3 "${HARNESS_DIR}/fixtures.py" tenant future-generated-at-2122 >"$CASE/tenant.json"
+seed_once
+cp "$FRAGMENT" "$CASE/before.yaml"
+rc="$(pull_rc)"
+[ "$rc" = "0" ] && cmp -s "$FRAGMENT" "$CASE/before.yaml" \
+  && ok "future stamp: refused fail-closed (last-known-good held)" \
+  || bad "future stamp: refused fail-closed (rc=$rc)"
+has "future stamp: the refusal names the stamp itself" "$(cat "$CASE/stderr.log")" \
+  "generated_at is in the future: 2122-02-10T03:00:00Z leads this clock by "
+has "future stamp: the refusal names the allowance" "$(cat "$CASE/stderr.log")" \
+  "past the 300s allowance"
+has "future stamp: the refusal says whose clock is wrong" "$(cat "$CASE/stderr.log")" \
+  "the producer's clock is wrong, not the document"
+
+# The allowance itself, pinned from both sides against the run's own clock (a
+# fixture cannot carry "six minutes ahead of whenever this runs"). Inside it a
+# fast clock is not a document fault; past it the document is refused, and the
+# boundary is what makes the sentence above checkable rather than decorative.
+new_case future-within-allowance
+python3 - "$CASE/tenant.json" <<'PY'
+import datetime
+import json
+import sys
+now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=60)
+doc = {"version": 1, "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "tenant": "pier",
+       "note": "a clock one minute fast",
+       "endpoints": [{"name": "blog", "url": "https://blog-pier.piercloud.site", "alerts": True, "type": "public"}]}
+open(sys.argv[1], "w").write(json.dumps(doc))
+PY
+seed_once
+rc="$(pull_rc)"
+is "allowance: a stamp 60 s ahead is accepted" "0" "$rc"
+lacks "allowance: 60 s ahead counts no failure" "$(cat "$CASE/stderr.log")" "tenant manifest failure"
+
+new_case future-past-allowance
+python3 - "$CASE/tenant.json" <<'PY'
+import datetime
+import json
+import sys
+now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=5400)
+doc = {"version": 1, "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "tenant": "pier",
+       "note": "a clock ninety minutes fast",
+       "endpoints": [{"name": "blog", "url": "https://blog-pier.piercloud.site", "alerts": True, "type": "public"}]}
+open(sys.argv[1], "w").write(json.dumps(doc))
+PY
+seed_once
+cp "$FRAGMENT" "$CASE/before.yaml"
+rc="$(pull_rc)"
+[ "$rc" = "0" ] && cmp -s "$FRAGMENT" "$CASE/before.yaml" \
+  && ok "allowance: a stamp 90 min ahead is refused, fail-closed" \
+  || bad "allowance: a stamp 90 min ahead is refused (rc=$rc)"
+has "allowance: 90 min ahead reads as 1h" "$(cat "$CASE/stderr.log")" "leads this clock by 1h "
+
+new_case future-days-ahead
+python3 - "$CASE/tenant.json" <<'PY'
+import datetime
+import json
+import sys
+# Three and a half days, not three: the lead is measured against the run's own
+# clock, so an exact unit boundary would read as the unit below it (259199 s is
+# "2d (259199s)"). Every fixture here stays inside its unit on purpose.
+now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3, hours=12)
+doc = {"version": 1, "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "tenant": "pier",
+       "note": "a clock three and a half days fast",
+       "endpoints": [{"name": "blog", "url": "https://blog-pier.piercloud.site", "alerts": True, "type": "public"}]}
+open(sys.argv[1], "w").write(json.dumps(doc))
+PY
+seed_once
+cp "$FRAGMENT" "$CASE/before.yaml"
+rc="$(pull_rc)"
+[ "$rc" = "0" ] && cmp -s "$FRAGMENT" "$CASE/before.yaml" \
+  && ok "allowance: a stamp 3 days ahead is refused, fail-closed" \
+  || bad "allowance: a stamp 3 days ahead is refused (rc=$rc)"
+has "allowance: 3 days ahead reads as 3d" "$(cat "$CASE/stderr.log")" "leads this clock by 3d "
 
 # SSRF resolution guard: an allowlisted host resolving to a private address
 new_case red-private-resolution
@@ -626,7 +790,9 @@ lacks "platform edge: the row no longer probes our own edge" "$(row_block 'publi
 has "platform edge: platform group" "$(row_block 'public edge')" "    group: platform"
 has "platform edge: 300 s cadence" "$(row_block 'public edge')" "    interval: 300s"
 has "platform edge: status condition" "$(row_block 'public edge')" '      - "[STATUS] == 200"'
-has "platform edge: body condition on the component" "$(row_block 'public edge')" '      - "[BODY].component.status == any(operational, under_maintenance)"'
+has "platform edge: body condition on the component" "$(row_block 'public edge')" '      - "[BODY].component.status == any(operational, under_maintenance, degraded_performance)"'
+has "platform edge: a degraded component keeps the row green (the banner carries the severity)" "$(row_block 'public edge')" 'any(operational, under_maintenance, degraded_performance)'
+lacks_row "platform edge: a real outage is not accepted as up" "public edge" 'degraded_performance, partial_outage'
 has "platform edge: body condition pins the component identity" "$(row_block 'public edge')" '      - "[BODY].component.id == 5wnz34mhfhrk"'
 has "platform edge: 200 alone is not enough" "$(row_block 'public edge')" '[BODY].component.status'
 has "platform edge: redirects not followed" "$(row_block 'public edge')" "      ignore-redirect: true"
@@ -745,6 +911,78 @@ has "accept: rejection notice pushed" "$(notices)" "candidate rejected"
 is "accept: rejected entries are not committed" "2" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["tenant"]["entries"]))' "$STATE")"
 printf 'ok\n' >"${WORK}/status.mode"
 
+# ---- (g1) #299: the statuses acceptance pages results and has its own cap --
+new_case heavy
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid-two >"$CASE/tenant.json"
+set_topic
+seed_once
+printf 'heavy\n' >"${WORK}/status.mode"
+rc="$(pull_rc)"
+is "heavy statuses: the candidate is accepted" "0" "$rc"
+has "heavy statuses: acceptance asks for one result per endpoint" "$(cat "${WORK}/status.lastpath")" "page=1&pageSize=1"
+is "heavy statuses: no rejection notice" "" "$(notices)"
+# The tooth: the same heavy body without the query is over 64 KiB, so the
+# pre-#299 code (manifest cap, no query) rejected it.
+heavy_full="$(python3 -c 'import sys, urllib.request; print(len(urllib.request.urlopen("http://127.0.0.1:%s/api/v1/endpoints/statuses" % sys.argv[1]).read()))' "$PORT")"
+[ "$heavy_full" -gt 65536 ] && ok "heavy statuses: the unpaged body is over the 64 KiB manifest cap ($heavy_full B)" || bad "heavy statuses: the unpaged body is over the 64 KiB manifest cap ($heavy_full B)"
+new_case huge
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid-two >"$CASE/tenant.json"
+set_topic
+seed_once
+pull_rc >/dev/null
+cp "$FRAGMENT" "$CASE/accepted.yaml"
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+printf 'huge\n' >"${WORK}/status.mode"
+rc="$(pull_rc)"
+is "huge statuses: rejected candidate exits 1" "1" "$rc"
+has "huge statuses: the page names the real reason" "$(notices)" "statuses body over 1048576 bytes"
+is "huge statuses: one rejection page" "1" "$(notices | grep -c 'candidate rejected')"
+rc="$(pull_rc)"
+is "huge statuses: the same candidate rejected again exits 1" "1" "$rc"
+is "huge statuses: the same candidate is not re-paged" "1" "$(notices | grep -c 'candidate rejected')"
+has "huge statuses: the repeat is logged" "$(cat "$CASE/stderr.log")" "rejected again (already paged)"
+printf 'drop:blog\n' >"${WORK}/status.mode"
+rc="$(pull_rc)"
+is "huge statuses: a different reason for the same candidate stays one incident" "1" "$(notices | grep -c 'candidate rejected')"
+printf 'ok\n' >"${WORK}/status.mode"
+rc="$(pull_rc)"
+is "huge statuses: the candidate accepted later exits 0" "0" "$rc"
+has "huge statuses: the acceptance resolves the incident" "$(notices)" "candidate accepted again"
+is "huge statuses: the resolved incident clears rejected_hash" "" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("rejected_hash",""))' "$STATE")"
+printf 'ok\n' >"${WORK}/status.mode"
+# #299 review F1: a refused page (429) is not delivered, so it is retried.
+new_case refused
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid-two >"$CASE/tenant.json"
+set_topic
+seed_once
+pull_rc >/dev/null
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+printf 'huge\n' >"${WORK}/status.mode"
+printf '429\n' >"${WORK}/ntfy.code"
+pull_rc >/dev/null
+is "refused page: the 429 attempt is made" "1" "$(notices | grep -c 'candidate rejected')"
+is "refused page: a refused page records no delivery" "" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("rejected_hash",""))' "$STATE")"
+has "refused page: the refusal is logged" "$(cat "$CASE/stderr.log")" "ntfy push refused: HTTP 429"
+rm -f "${WORK}/ntfy.code"
+pull_rc >/dev/null
+is "refused page: the next run retries and delivers" "2" "$(notices | grep -c 'candidate rejected')"
+pull_rc >/dev/null
+is "refused page: a delivered page is not repeated" "2" "$(notices | grep -c 'candidate rejected')"
+# #299 review F2: the candidate withdrawn (manifests back to the accepted
+# render) ends the incident on the identical-bytes path; the same candidate
+# offered again later is a new incident and pages again.
+printf 'ok\n' >"${WORK}/status.mode"
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid-two >"$CASE/tenant.json"
+rc="$(pull_rc)"
+is "withdrawn: the accepted render exits 0" "0" "$rc"
+has "withdrawn: the identical-bytes path resolves the incident" "$(notices)" "rejection resolved"
+is "withdrawn: rejected_hash is cleared" "" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("rejected_hash",""))' "$STATE")"
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+printf 'huge\n' >"${WORK}/status.mode"
+pull_rc >/dev/null
+is "withdrawn: the same candidate offered again pages again" "3" "$(notices | grep -c 'candidate rejected')"
+printf 'ok\n' >"${WORK}/status.mode"
+
 # ---- (g2) crash window: an unaccepted in-place candidate is re-gated -------
 new_case crash
 python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
@@ -835,6 +1073,9 @@ STUB_SYSTEMCTL
 chmod +x "${WORK}/sysbin/systemctl"
 install_env() {
   export STATUS_PULLER=on TENANT_USER=pier ANCHOR_ROLE=operator NTFY_TOPIC=pc-test NTFY_TOKEN=tk_supersecret
+  # The bound slice (owner ruling 2026-12-18): the seed draws the slice rows only
+  # for a slice this anchor declares, so the install case declares it.
+  export SLICE_BOUND=pier
   export GATUS_PULLER_SBIN="${WORK}/install/sbin/pull.sh"
   export GATUS_PULLER_ENV_FILE="${WORK}/install/etc/gatus-pull.env"
   export GATUS_PULLER_STATE_DIR="${WORK}/install/var"
@@ -859,6 +1100,9 @@ is "install: service unit mode 0644" "644" "$(stat -c %a "${WORK}/install/system
 has "install: env carries the tenant manifest URL" "$(cat "${WORK}/install/etc/gatus-pull.env")" "meta-pier.piercloud.site/.well-known/pc-status.json"
 has "install: env carries the platform manifest URL" "$(cat "${WORK}/install/etc/gatus-pull.env")" "platform.piercloud.net/.well-known/pc-status.json"
 has "install: env carries the ntfy topic" "$(cat "${WORK}/install/etc/gatus-pull.env")" "NTFY_TOPIC=pc-test"
+has "install: env carries the bound slice" "$(cat "${WORK}/install/etc/gatus-pull.env")" "GATUS_PULL_BOUND_SLICE=pier"
+has "install: the testing exception is declared empty, with its issue linked" "$(cat "${WORK}/install/etc/gatus-pull.env")" "GATUS_PULL_TESTING_SLICE=''"
+has "install: the testing exception names the binding issue beside it" "$(cat "${WORK}/install/etc/gatus-pull.env")" "issues/311"
 has "install: seeded fragment carries the seeded rows" "$(cat "${WORK}/install/etc/gatus/tenant-endpoints.yaml")" "name: your piercloud"
 # (RT2, #291 r2 fold) The one tenant-controlled `.site` landing the SEED may
 # reach is the NAMED slice row: `your piercloud` at
@@ -972,8 +1216,335 @@ mutation_tooth "pinned target: dropping the body identity condition is refused" 
   "${WORK}/mut-body-status-drop-id.yaml" "$PINNED_ID" '      - "[STATUS] == 200"' \
   "non-canonical condition"
 mutation_tooth "pinned target: grading an outage as green is refused" \
-  "${WORK}/mut-status-widened.yaml" 'any(operational, under_maintenance)"' \
-  'any(operational, under_maintenance, major_outage)"' "non-canonical condition"
+  "${WORK}/mut-status-widened.yaml" 'any(operational, under_maintenance, degraded_performance)"' \
+  'any(operational, under_maintenance, degraded_performance, major_outage)"' "non-canonical condition"
+mutation_tooth "pinned target: dropping degraded_performance from the row is refused" \
+  "${WORK}/mut-status-narrowed.yaml" 'any(operational, under_maintenance, degraded_performance)"' \
+  'any(operational, under_maintenance)"' "non-canonical condition"
+
+# ---- (n) the Cloudflare banner (option C, owner 2026-12-18: "yes C") ------
+# Gatus has no non-binary endpoint state (v5.38.0: a Result carries a boolean
+# success, an event is HEALTHY or UNHEALTHY), so the component's severity rides
+# the one severity surface it has: the page-wide announcements banner, which is
+# static YAML in the config DIRECTORY that Gatus deep-merges and reloads. The
+# puller owns that file, writes it from Cloudflare's own report, and CLEARS it
+# rather than leaving a stale claim - the row, which reads the same document,
+# is the red one. Every tooth below drives the real module end to end.
+CF_COMPONENT_URL="https://www.cloudflarestatus.com/api/v2/components/5wnz34mhfhrk.json"
+CF_INCIDENTS_URL="https://www.cloudflarestatus.com/api/v2/incidents/unresolved.json"
+cf_component() { # $1 status, $2 name (default CDN/Cache)
+  printf '{"component":{"id":"5wnz34mhfhrk","name":"%s","status":"%s","group":"Cloudflare Sites and Services"}}\n' "${2:-CDN/Cache}" "$1" \
+    | stub_fixture "$CF_COMPONENT_URL" body
+}
+cf_component_foreign() { # a document about a DIFFERENT component
+  printf '{"component":{"id":"abcd1234","name":"CDN/Cache","status":"%s"}}\n' "$1" \
+    | stub_fixture "$CF_COMPONENT_URL" body
+}
+cf_incidents() { # $1 incident id, $2 title, $3 component id (default the pinned one)
+  printf '{"incidents":[{"id":"%s","name":"%s","status":"identified","components":[{"id":"%s"}]}]}\n' \
+    "$1" "$2" "${3:-5wnz34mhfhrk}" | stub_fixture "$CF_INCIDENTS_URL" body
+}
+cf_garbage() { printf 'not json\n' | stub_fixture "$1" body; }
+cf_no_documents() {
+  rm -f "$CASE/curl/$(stub_key "$CF_COMPONENT_URL").body" "$CASE/curl/$(stub_key "$CF_INCIDENTS_URL").body"
+}
+announce_last() { tail -1 "$ANNOUNCE" 2>/dev/null || true; }
+
+new_case banner
+python3 "$HARNESS_DIR/fixtures.py" tenant disabled-optout >"$CASE/tenant.json"
+python3 "$HARNESS_DIR/fixtures.py" platform edge >"$CASE/platform.json"
+cf_no_documents
+seed_once
+rc="$(pull_rc)"
+is "banner: pull exits 0 with no Cloudflare document" "0" "$rc"
+is "banner: an unreadable status document CLEARS the banner" "announcements: []" "$(announce_last)"
+has "banner: the clear logs its reason" "$(cat "$CASE/stderr.log")" "the Cloudflare component document is not JSON"
+is "banner: the file is 0644 (it carries no secret)" "644" "$(stat -c %a "$ANNOUNCE")"
+is "banner: the cleared file is the header plus one line" "6" "$(wc -l <"$ANNOUNCE")"
+case "$ANNOUNCE" in
+  "$CASE"/*.yaml) ok "banner: the file sits beside config.yaml and ends .yaml" ;;
+  *) bad "banner: the file sits beside config.yaml and ends .yaml ($ANNOUNCE)" ;;
+esac
+cmp -s "$CONFIG" <(printf 'endpoints:\n') && ok "banner: config.yaml untouched" || bad "banner: config.yaml untouched"
+
+cf_component operational
+rc="$(pull_rc)"
+is "banner: operational keeps it cleared" "announcements: []" "$(announce_last)"
+
+cf_component degraded_performance
+cf_incidents kd9clyqk8rp5 "Increased HTTP Response Times"
+rc="$(pull_rc)"
+is "banner: degraded_performance exits 0" "0" "$rc"
+has "banner: degraded_performance is a warning (amber)" "$(cat "$ANNOUNCE")" "    type: warning"
+has "banner: the message names the incident and its link" "$(cat "$ANNOUNCE")" \
+  "message: 'Cloudflare CDN degraded: Increased HTTP Response Times https://www.cloudflarestatus.com/incidents/kd9clyqk8rp5'"
+has "banner: the timestamp is UTC RFC3339 seconds" "$(sed -n 's/^  - timestamp: \(.*\)$/\1/p' "$ANNOUNCE")" "Z"
+has "banner: the row is still green-shaped (the condition accepts it)" "$(row_block 'public edge')" "degraded_performance"
+cp "$ANNOUNCE" "$CASE/banner.first"
+rc="$(pull_rc)"
+is "banner: the second run exits 0" "0" "$rc"
+cmp -s "$ANNOUNCE" "$CASE/banner.first" && ok "banner: an unchanged banner is byte-identical (no reload churn, stable age)" \
+  || bad "banner: an unchanged banner is byte-identical"
+has "banner: the unchanged run says so" "$(cat "$CASE/stderr.log")" "the component reports degraded_performance"
+lacks "banner: no write happened on the unchanged run" "$(cat "$CASE/stderr.log")" "file written"
+
+cf_component partial_outage
+rc="$(pull_rc)"
+has "banner: partial_outage reddens the banner" "$(cat "$ANNOUNCE")" "    type: outage"
+has "banner: outage wording" "$(cat "$ANNOUNCE")" "message: 'Cloudflare CDN outage:"
+cf_component major_outage
+rc="$(pull_rc)"
+has "banner: major_outage is an outage too" "$(cat "$ANNOUNCE")" "    type: outage"
+
+cf_component degraded_performance
+cf_incidents abcd1234 "Someone else's incident" othercomponent
+rc="$(pull_rc)"
+has "banner: an incident about another component is not claimed" "$(cat "$ANNOUNCE")" \
+  "no open incident names the pinned component"
+lacks "banner: the foreign title never reaches the page" "$(cat "$ANNOUNCE")" "Someone else's incident"
+has "banner: the fallback still names our target" "$(cat "$ANNOUNCE")" "CDN/Cache reports degraded_performance"
+
+cf_incidents kd9clyqk8rp5 "Workers' <b>edge</b> \$HOME *degraded* [x](y)"
+rc="$(pull_rc)"
+if grep -q '\$' "$ANNOUNCE"; then bad "banner: no dollar sign reaches the file (Gatus expands env vars)"; else ok "banner: no dollar sign reaches the file (Gatus expands env vars)"; fi
+lacks "banner: the third party's quote never reaches the YAML scalar" "$(cat "$ANNOUNCE")" "Workers'"
+lacks "banner: no HTML from the third party" "$(cat "$ANNOUNCE")" "<b>"
+lacks "banner: no markdown emphasis from the third party" "$(cat "$ANNOUNCE")" "*degraded*"
+has "banner: the readable words survive the squeeze" "$(cat "$ANNOUNCE")" "Workers b edge /b HOME degraded x (y)"
+
+cf_component something_new
+rc="$(pull_rc)"
+is "banner: an unrecognised status clears rather than invents" "announcements: []" "$(announce_last)"
+has "banner: and says why" "$(cat "$CASE/stderr.log")" "unrecognised status something_new"
+
+cf_component degraded_performance
+cf_incidents kd9clyqk8rp5 "Increased HTTP Response Times"
+rc="$(pull_rc)"
+cf_garbage "$CF_INCIDENTS_URL"
+rc="$(pull_rc)"
+has "banner: an unreadable incident document still says degraded" "$(cat "$ANNOUNCE")" "    type: warning"
+has "banner: and points at the status page" "$(cat "$ANNOUNCE")" "https://www.cloudflarestatus.com/"
+cf_no_documents
+rc="$(pull_rc)"
+is "banner: a vanished status document clears the banner (no stale amber)" "announcements: []" "$(announce_last)"
+is "banner: and the pull still succeeds" "0" "$rc"
+
+cf_component_foreign degraded_performance
+rc="$(pull_rc)"
+is "banner: a document about another component clears the banner" "announcements: []" "$(announce_last)"
+has "banner: and names the identity failure" "$(cat "$CASE/stderr.log")" "about another component"
+
+# The grammar is the renderer's one contract: everything the puller would not
+# have written is refused by the REAL verify_announcements_text.
+cf_component degraded_performance
+cf_incidents kd9clyqk8rp5 "Increased HTTP Response Times"
+rc="$(pull_rc)"
+cp "$ANNOUNCE" "$CASE/banner-golden.yaml"
+announce_verdict() { # $1 = file -> 'accepted' or 'refused: <reason>'
+  python3 - "$1" "$WORK/module.py" <<'PY'
+import sys
+path, module_path = sys.argv[1], sys.argv[2]
+namespace = {"__name__": "puller"}
+with open(module_path, "r", encoding="utf-8") as handle:
+    exec(compile(handle.read(), module_path, "exec"), namespace)
+with open(path, "r", encoding="utf-8") as handle:
+    text = handle.read()
+try:
+    namespace["verify_announcements_text"](text)
+except namespace["FragmentError"] as exc:
+    print("refused: %s" % exc)
+else:
+    print("accepted")
+PY
+}
+announce_mutation_tooth() { # $1 label, $2 dst, $3 old, $4 new, $5 expected reason
+  python3 - "$CASE/banner-golden.yaml" "$2" "$3" "$4" <<'PY' || { bad "$1 (the mutation anchor is absent)"; return; }
+import sys
+src, dst, old, new = sys.argv[1:5]
+text = open(src, encoding="utf-8").read()
+if text.count(old) != 1:
+    raise SystemExit("mutation anchor occurs %d times: %r" % (text.count(old), old))
+with open(dst, "w", encoding="utf-8") as handle:
+    handle.write(text.replace(old, new, 1))
+PY
+  local verdict; verdict="$(announce_verdict "$2")"
+  case "$verdict" in
+    *"$5"*) ok "$1" ;;
+    *) bad "$1 (verdict: ${verdict:-<empty>})" ;;
+  esac
+}
+is "banner grammar: the real file is accepted" "accepted" "$(announce_verdict "$CASE/banner-golden.yaml")"
+announce_mutation_tooth "banner grammar: an 'information' type is refused" "$CASE/mut-type.yaml" \
+  "    type: warning" "    type: information" "is not one this puller writes"
+announce_mutation_tooth "banner grammar: a dollar is refused" "$CASE/mut-dollar.yaml" \
+  "Cloudflare CDN degraded" "Cloudflare \$CDN degraded" "must not carry"
+announce_mutation_tooth "banner grammar: an unquoted message is refused" "$CASE/mut-unquoted.yaml" \
+  "message: '" "message: " "must be single-quoted"
+announce_mutation_tooth "banner grammar: an extra key is refused" "$CASE/mut-extra.yaml" \
+  "    message: '" "    archived: false
+    message: '" "non-canonical shape"
+announce_mutation_tooth "banner grammar: a non-RFC3339 timestamp is refused" "$CASE/mut-stamp.yaml" \
+  "2026-" "2026/1" "not UTC RFC3339 seconds"
+announce_mutation_tooth "banner grammar: dropping the header is refused" "$CASE/mut-header.yaml" \
+  "# DISPATCH-MANAGED by terraform-piercloud-anchor." "# not the header" "does not start with the puller header"
+
+# Two writers, two files: a config.yaml that already owns 'announcements' is
+# left alone rather than deep-merged into a fight.
+new_case banner-own
+python3 "$HARNESS_DIR/fixtures.py" platform edge >"$CASE/platform.json"
+printf 'announcements: []\n' >>"$CONFIG"
+cf_component degraded_performance
+cf_incidents kd9clyqk8rp5 "Increased HTTP Response Times"
+rc="$(pull_rc)"
+is "banner: a config.yaml that owns announcements still pulls (rc)" "0" "$rc"
+[ ! -e "$ANNOUNCE" ] && ok "banner: and the puller writes no file of its own" || bad "banner: and the puller writes no file of its own"
+has "banner: the refusal is logged" "$(cat "$CASE/stderr.log")" "config.yaml declares its own"
+
+# The path is part of the contract: Gatus only reloads its config DIRECTORY.
+new_case banner-path
+printf 'GATUS_PULL_ANNOUNCE=%s/elsewhere/announcements.yaml\n' "$CASE" >>"$CASE/env"
+rc="$(pull_rc)"
+is "banner path: outside the config directory is refused (rc)" "2" "$rc"
+has "banner path: and says which rule" "$(cat "$CASE/stderr.log")" "must sit in Gatus's config directory"
+printf 'GATUS_PULL_ANNOUNCE=%s/.hidden.yaml\n' "$CASE" >>"$CASE/env"
+rc="$(pull_rc)"
+is "banner path: a hidden file is refused (rc)" "2" "$rc"
+printf 'GATUS_PULL_ANNOUNCE=%s/announcements.yaml\n' "$CASE" >>"$CASE/env"
+rc="$(pull_rc)"
+is "banner path: the canonical path is accepted again (rc)" "0" "$rc"
+
+# ---- (h) the slice scope: bound, testing, or nothing ----------------------
+# The owner's ruling of 2026-12-18, on the nail: "theoretically the pier slice is
+# not bound to the pier anchor yet, so it does not auto-unlock and theoretically
+# should not show pier rows for the status, but we can make an exception for
+# testing". So the puller reads a slice's manifest ONLY for a slice explicitly
+# bound to it (GATUS_PULL_BOUND_SLICE) or named in the explicit unbound-testing
+# exception (GATUS_PULL_TESTING_SLICE); the exception's rows say so in their name
+# AND page exactly like a bound slice's (owner 2026-12-19, t862: "so B for now but
+# why don't we get paged? we should" - the exception stands in for the missing
+# binding, so it must carry the binding's consequence: an unbound slice whose
+# rows exist only by hand is still the tenant's alarm, and the anchor's push
+# channel is the owner's own topic, not a claim of authority over the slice); and
+# everything the manifest draws is a ROW - nothing here reaches an unlock or a
+# trust decision, which the last group states as the code fact it is.
+row_names() { grep '^  - name: ' "$FRAGMENT" | sed 's/^  - name: //'; }
+
+# bound: the bytes are the golden's, and no row carries the testing word
+new_case scope-bound
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+python3 "${HARNESS_DIR}/fixtures.py" platform valid >"$CASE/platform.json"
+set_topic
+seed_once
+rc="$(pull_rc)"
+is "scope bound: pull exits 0" "0" "$rc"
+lacks "scope bound: no row says testing, not bound" "$(cat "$FRAGMENT")" "(testing, not bound)"
+if cmp -s "$FRAGMENT" "$GOLDEN"; then ok "scope bound: the fragment is byte-for-byte the pre-ruling golden"; else bad "scope bound: a bound anchor's fragment moved"; fi
+
+# testing: the same document, every tenant-scoped row labelled - and every one
+# of those rows carrying the same alert stanza a bound slice's rows carry. The
+# episode shape is Gatus's own: failure-threshold 3 at a 60 s interval is three
+# minutes of real outage before the first page (a short blip never pages), and
+# send-on-resolved sends the one recovery page when it is over.
+new_case scope-testing
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+python3 "${HARNESS_DIR}/fixtures.py" platform valid >"$CASE/platform.json"
+sed -i 's/^GATUS_PULL_BOUND_SLICE=pier$/GATUS_PULL_TESTING_SLICE=pier/' "$CASE/env"
+set_topic
+seed_once
+rc="$(pull_rc)"
+is "scope testing: pull exits 0" "0" "$rc"
+has "scope testing: the slice row says testing, not bound" "$(row_names)" "your piercloud (testing, not bound)"
+has "scope testing: the gate row says testing, not bound" "$(row_names)" "private (gate) (testing, not bound)"
+has "scope testing: the manifest's own row says testing, not bound" "$(row_names)" "blog (testing, not bound)"
+has "scope testing: the platform row is untouched" "$(row_names)" "platform"
+has_row "scope testing: the slice row pages (t862: an unbound slice's outage is still the tenant's alarm)" \
+  "your piercloud (testing, not bound)" "    alerts:"
+has_row "scope testing: the slice row's page is class 5, the same urgency a bound slice gets" \
+  "your piercloud (testing, not bound)" 'TRIGGERED: "5"'
+has_row "scope testing: the slice row waits for three failed checks, so a blip does not page" \
+  "your piercloud (testing, not bound)" "failure-threshold: 3"
+has_row "scope testing: the slice row sends the one recovery page when the episode ends" \
+  "your piercloud (testing, not bound)" "send-on-resolved: true"
+has_row "scope testing: the gate row pages too" "private (gate) (testing, not bound)" "    alerts:"
+has_row "scope testing: a manifest site row keeps its own class-4 stanza" "blog (testing, not bound)" "    alerts:"
+has_row "scope testing: a manifest site row keeps its own class-4 priority" "blog (testing, not bound)" "priority: 4"
+lacks_row "scope testing: a manifest site row is never the class-5 night-emergency bridge" \
+  "blog (testing, not bound)" 'TRIGGERED: "5"'
+if grep -q '^  - name: your piercloud$' "$FRAGMENT"; then bad "scope testing: an unlabelled slice row survived"; else ok "scope testing: no row claims an unlabelled slice"; fi
+
+# testing with no push channel: the same rows, no stanza anywhere - a page with
+# nowhere to go is not a promise, and the render warns about it. The install case
+# above EXPORTS NTFY_TOPIC into this harness's own environment, so "no push
+# channel" has to be unset for the puller's process: the case env file carries no
+# topic either way, and without the -u the puller would inherit pc-test and this
+# case would prove nothing.
+pull_no_topic() { ( cd "$CASE" && env -u NTFY_TOPIC -u NTFY_TOKEN GATUS_PULLER_ENV_FILE="$CASE/env" \
+  PYTHONPATH="${WORK}/stub" STUB_CURL_DIR="$CASE/curl" bash "${WORK}/pull.sh" "$@" >"$CASE/stdout.log" 2>"$CASE/stderr.log" ); }
+pull_rc_no_topic() { local rc=0; pull_no_topic "$@" || rc=$?; printf '%s' "$rc"; }
+new_case scope-testing-notopic
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+python3 "${HARNESS_DIR}/fixtures.py" platform valid >"$CASE/platform.json"
+sed -i 's/^GATUS_PULL_BOUND_SLICE=pier$/GATUS_PULL_TESTING_SLICE=pier/' "$CASE/env"
+rc="$(pull_rc_no_topic)"
+is "scope testing, no topic: pull exits 0" "0" "$rc"
+lacks "scope testing, no topic: no row carries an alert stanza" "$(cat "$FRAGMENT")" "alerts:"
+has "scope testing, no topic: the rows are still drawn and labelled" "$(row_names)" "your piercloud (testing, not bound)"
+lacks_row "scope testing, no topic: the labelled slice row has no stanza to send" \
+  "your piercloud (testing, not bound)" "failure-threshold"
+
+# nothing declared: no tenant fetch at all, and the dashboard is the platform's
+new_case scope-none
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+python3 "${HARNESS_DIR}/fixtures.py" platform valid >"$CASE/platform.json"
+sed -i '/^GATUS_PULL_BOUND_SLICE=pier$/d' "$CASE/env"
+set_topic
+seed_once
+rc="$(pull_rc)"
+is "scope none: pull exits 0" "0" "$rc"
+printf 'SCOPE-NONE stdout:%s\n' "$(cat "$CASE/stdout.log")"
+printf 'SCOPE-NONE stderr:%s\n' "$(cat "$CASE/stderr.log")"
+lacks "scope none: no slice row is drawn" "$(row_names)" "your piercloud"
+lacks "scope none: no site row is drawn" "$(row_names)" "blog"
+has "scope none: the platform row is still drawn" "$(row_names)" "platform"
+has "scope none: the run says why the tenant channel is off" "$(cat "$CASE/stderr.log" "$CASE/stdout.log")" "the tenant channel is off"
+lacks "scope none: no tenant failure was recorded" "$(cat "$CASE/stderr.log" "$CASE/stdout.log")" "tenant manifest failure"
+
+# a declaration that names another slice fails closed: nothing fetched, nothing
+# drawn, exit non-zero - a stale or mis-dispatched value must be loud.
+new_case scope-mismatch
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+python3 "${HARNESS_DIR}/fixtures.py" platform valid >"$CASE/platform.json"
+sed -i 's/^GATUS_PULL_BOUND_SLICE=pier$/GATUS_PULL_BOUND_SLICE=alice/' "$CASE/env"
+seed_once
+rc="$(pull_rc)"
+is "scope mismatch: pull exits 1" "1" "$rc"
+has "scope mismatch: the refusal names the alias it serves" "$(cat "$CASE/stderr.log" "$CASE/stdout.log")" "is not this anchor's alias"
+
+# both declarations naming different slices are a config error the puller
+# refuses at startup, not a guess about which one is meant.
+new_case scope-both
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+printf 'GATUS_PULL_TESTING_SLICE=alice\n' >>"$CASE/env"
+seed_once
+rc="$(pull_rc)"
+is "scope both: two different slices are refused" "2" "$rc"
+has "scope both: the refusal says one anchor declares one slice" "$(cat "$CASE/stderr.log" "$CASE/stdout.log")" "one anchor declares one slice"
+
+# a value that is not a plain alias is refused before any fetch: a typo never
+# becomes a request to a composed host.
+new_case scope-bad
+python3 "${HARNESS_DIR}/fixtures.py" tenant valid >"$CASE/tenant.json"
+sed -i 's/^GATUS_PULL_BOUND_SLICE=pier$/GATUS_PULL_BOUND_SLICE=Pier_01/' "$CASE/env"
+seed_once
+rc="$(pull_rc)"
+is "scope bad: an Alias_Shaped odd value is refused" "2" "$rc"
+has "scope bad: the refusal names the variable" "$(cat "$CASE/stderr.log" "$CASE/stdout.log")" "GATUS_PULL_BOUND_SLICE"
+
+# item 3 of the ruling, as a code fact rather than a promise: the puller's own
+# text can fetch, validate and render, and holds no word for a capability.
+for word in unseal clevis ed25519 private_key sign_payload enroll_passkey; do
+  if grep -q "$word" "${WORK}/pull.sh"; then bad "ruling item 3: the puller's text carries '$word'"; else ok "ruling item 3: the puller's text carries no '$word'"; fi
+done
 
 # ---- CI wiring -------------------------------------------------------------
 has "CI runs this harness" "$(cat "$CI")" "tests/gatus-pull/run-test.sh"

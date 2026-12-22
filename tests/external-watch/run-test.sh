@@ -325,11 +325,16 @@ open(case + "/platform.json", "w").write(json.dumps(platform))
 PY
 }
 
-run_block() { # $1 case dir; env: STATUS_PULLER, TENANT_USER, plus optional api override
+run_block() { # $1 case dir; env: STATUS_PULLER, TENANT_USER, SLICE_BOUND/SLICE_TESTING, plus api override
+  # SLICE_BOUND defaults to the tenant: the block's scope rule (owner ruling
+  # 2026-12-18) keeps the tenant channel only for a slice the anchor declares, so
+  # every pre-existing case is a BOUND anchor and the scope cases below pass the
+  # declarations explicitly (an empty SLICE_BOUND is the "declared nothing" arm).
   local dir="$1"
   rm -f "$dir/calls.txt"
   ( cd "$dir" && work="$dir" fail="" STUB_CURL_DIR="$dir" \
       STATUS_PULLER="${STATUS_PULLER-on}" TENANT_USER="${TENANT_USER-pier}" \
+      SLICE_BOUND="${SLICE_BOUND-${TENANT_USER-pier}}" SLICE_TESTING="${SLICE_TESTING-}" \
       bash -c 'set -uo pipefail; source "$0"; printf "%s" "${fail:-}"' "${WORK}/block.sh" )
 }
 
@@ -517,14 +522,14 @@ targets() { # env: WATCH_TENANTS [WATCH_TENANTS_UNSET=1] PROBE_OVERRIDE LEGACY_*
 }
 
 r="$(WATCH_TENANTS="" LEGACY_TENANT_USER=pier LEGACY_STATUS_PULLER=on LEGACY_PROBE_URL=https://pier.status.piercloud.net/ targets)"
-is "legacy: unset list = one legacy target" '0|[{"alias":"pier","label":"","puller":"on","probe_url":"https://pier.status.piercloud.net/","legacy":true}]' "$r"
+is "legacy: unset list = one legacy target" '0|[{"alias":"pier","label":"","puller":"on","probe_url":"https://pier.status.piercloud.net/","legacy":true,"bound":"","testing":""}]' "$r"
 r="$(WATCH_TENANTS=" , " LEGACY_TENANT_USER=pier LEGACY_STATUS_PULLER=no targets)"
-is "legacy: blank list + puller off" '0|[{"alias":"pier","label":"","puller":"","probe_url":"","legacy":true}]' "$r"
+is "legacy: blank list + puller off" '0|[{"alias":"pier","label":"","puller":"","probe_url":"","legacy":true,"bound":"","testing":""}]' "$r"
 # Functional r5 F2 (#209): the unset-safe default is only reachable with the
 # variable absent; under the block's own `set -u` a bare `${WATCH_TENANTS}`
 # aborts the targets job (no matrix, every leg skipped).
 r="$(WATCH_TENANTS_UNSET=1 LEGACY_TENANT_USER=pier LEGACY_STATUS_PULLER=on LEGACY_PROBE_URL=https://pier.status.piercloud.net/ targets)"
-is "unset WATCH_TENANTS: the - default keeps the legacy target" '0|[{"alias":"pier","label":"","puller":"on","probe_url":"https://pier.status.piercloud.net/","legacy":true}]' "$r"
+is "unset WATCH_TENANTS: the - default keeps the legacy target" '0|[{"alias":"pier","label":"","puller":"on","probe_url":"https://pier.status.piercloud.net/","legacy":true,"bound":"","testing":""}]' "$r"
 r="$(WATCH_TENANTS_UNSET=1 LEGACY_TENANT_USER=zed PROBE_OVERRIDE=https://b.example/ targets)"
 has "unset WATCH_TENANTS: the override still applies" "$r" '"probe_url":"https://b.example/"'
 # Functional r3 F2: the legacy puller mapping (same accepted set as the puller).
@@ -541,14 +546,14 @@ has "legacy: probe_url override wins" "$r" '"probe_url":"https://b.example/"'
 
 r="$(WATCH_TENANTS="pier:puller, alice bob:puller" LEGACY_STATUS_PULLER=on LEGACY_TENANT_USER=zed targets)"
 is "list: three legs, flags, nested URLs, legacy values ignored" \
-  '0|[{"alias":"pier","label":"pier","puller":"on","probe_url":"https://pier.status.piercloud.net/","legacy":false},{"alias":"alice","label":"alice","puller":"","probe_url":"https://alice.status.piercloud.net/","legacy":false},{"alias":"bob","label":"bob","puller":"on","probe_url":"https://bob.status.piercloud.net/","legacy":false}]' "$r"
+  '0|[{"alias":"pier","label":"pier","puller":"on","probe_url":"https://pier.status.piercloud.net/","legacy":false,"bound":"","testing":""},{"alias":"alice","label":"alice","puller":"","probe_url":"https://alice.status.piercloud.net/","legacy":false,"bound":"","testing":""},{"alias":"bob","label":"bob","puller":"on","probe_url":"https://bob.status.piercloud.net/","legacy":false,"bound":"","testing":""}]' "$r"
 r="$(WATCH_TENANTS="pier:puller" PROBE_OVERRIDE=https://x.example/ targets)"
 has "list: single target takes the override" "$r" '"probe_url":"https://x.example/"'
 
 refuses() { # $1 label, $2 list, $3 expected message fragment, [$4 override]
   local r legacy
   r="$(WATCH_TENANTS="$2" PROBE_OVERRIDE="${4-}" LEGACY_TENANT_USER=zed LEGACY_PROBE_URL=https://zed.example/ targets)"
-  legacy='[{"alias":"zed","label":"","puller":"","probe_url":"'"${4:-https://zed.example/}"'","legacy":true}]'
+  legacy='[{"alias":"zed","label":"","puller":"","probe_url":"'"${4:-https://zed.example/}"'","legacy":true,"bound":"","testing":""}]'
   case "$r" in
     refused\|*)
       has "$1" "$r" "$3"
@@ -599,7 +604,7 @@ refuses "refuse: FF-only list" $'\f' "bad alias"
 # Functional r4 F2: the gate strips the separator BYTES, never the letters t/n
 # or a backslash (an over-wide bracket would turn these into the legacy path).
 r="$(WATCH_TENANTS="tnt" targets)"
-is "accept: alias of only t/n letters is one tenant leg" '0|[{"alias":"tnt","label":"tnt","puller":"","probe_url":"https://tnt.status.piercloud.net/","legacy":false}]' "$r"
+is "accept: alias of only t/n letters is one tenant leg" '0|[{"alias":"tnt","label":"tnt","puller":"","probe_url":"https://tnt.status.piercloud.net/","legacy":false,"bound":"","testing":""}]' "$r"
 refuses "refuse: backslash-only list" '\\' "bad alias"
 refuses "refuse: t/n-only short list" "tn" "bad alias"
 r="$(WATCH_TENANTS=$' \t\n, ' LEGACY_TENANT_USER=pier targets)"

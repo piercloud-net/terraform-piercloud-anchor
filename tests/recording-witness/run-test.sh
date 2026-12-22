@@ -268,7 +268,7 @@ fail=0
 # CI ships shellcheck and runs the tooth), so the effective floor subtracts
 # the recorded skip (functional round-2 LOW: a 473-pass no-shellcheck run
 # hard-failed the 474 floor).
-MIN_CHECKS=1185
+MIN_CHECKS=1214
 SHELLCHECK_SKIPPED=0
 ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
@@ -8684,6 +8684,103 @@ else
 fi
 if recording_witness_disable; then ok "disable is idempotent"; else bad "second disable failed"; fi
 
+# ---- (h2) #299 the recorded pause: timer disabled + stopped, no acceptance,
+# a visible row pushed red. Runs the real PAUSE span + the real
+# recording_witness_pause from the witness span, in subshells with stubs.
+has()   { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1 (missing: $3)" ;; esac; }
+lacks() { case "$2" in *"$3"*) bad "$1 (unexpected: $3)" ;; *) ok "$1" ;; esac; }
+PAUSE_BEGIN='# --- BEGIN RECORDING WITNESS PAUSE (#299) ---'
+PAUSE_END='# --- END RECORDING WITNESS PAUSE ---'
+for marker in "$PAUSE_BEGIN" "$PAUSE_END"; do
+  [ "$(grep -cxF -- "$marker" "$PROVISION" || true)" = "1" ] || bad "pause: marker '$marker' is not unique"
+done
+awk -v b="$PAUSE_BEGIN" -v e="$PAUSE_END" '$0 == e { f = 0 } f { print } $0 == b { f = 1 }' "$PROVISION" >"${WORK}/pause.src"
+sed -n '/^img_gatus_key() {/,/^}/p' "$PROVISION" >>"${WORK}/pause.src"
+PAUSE_DIR="${WORK}/pause"
+mkdir -p "$PAUSE_DIR"
+pause_case() { # $1 = RECORDING_WITNESS_PAUSED, $2 = what is-enabled answers; runs item_add then (paused) the pause
+  : >"${PAUSE_DIR}/log"
+  (
+    # shellcheck disable=SC1091
+    source "${WORK}/pause.src"
+    GATUS_PORT=8080
+    RECORDING_WITNESS_PAUSED_TOKEN_FILE="${PAUSE_DIR}/etc/recording-witness-paused.token"
+    RECORDING_WITNESS_PAUSED="$1"
+    RECORDING_WITNESS_KEY="key-sentinel"
+    PAUSE_IS_ENABLED="$2"
+    systemctl() {
+      printf 'systemctl %s\n' "$*" >>"${PAUSE_DIR}/log"
+      case "$1" in is-enabled) printf '%s\n' "$PAUSE_IS_ENABLED" ;; is-active|show) printf 'inactive\n' ;; esac
+      return 0
+    }
+    # The stub logs argv, then stdin with the token redacted.
+    pause_redact='s/earer [0-9a-f]\{64\}/earer <64hex>/'
+    curl() { printf 'curl %s\n' "$*" >>"${PAUSE_DIR}/log"; sed "$pause_redact" >>"${PAUSE_DIR}/log"; return 0; }
+    gatus_ext_items=()
+    recording_witness_paused_item_add
+    printf '%s\n' "${gatus_ext_items[@]}" >"${PAUSE_DIR}/items"
+    if recording_witness_paused; then recording_witness_pause; fi
+  ) >"${PAUSE_DIR}/out" 2>&1
+}
+pause_rc=0; pause_case 1 disabled || pause_rc=$?
+is "pause: a paused run completes" "0" "$pause_rc"
+has "pause: the row is rendered" "$(cat "${PAUSE_DIR}/items")" '  - name: "recording witness paused (un-runnable - see issue 296)"'
+has "pause: the row sits in group anchor" "$(cat "${PAUSE_DIR}/items")" "    group: anchor"
+lacks "pause: the row has no heartbeat (nothing pushes it again)" "$(cat "${PAUSE_DIR}/items")" "heartbeat"
+lacks "pause: the row has no alert (the pause pages nobody)" "$(cat "${PAUSE_DIR}/items")" "alerts"
+grep -qE '^[0-9a-f]{64}$' "${PAUSE_DIR}/etc/recording-witness-paused.token" && ok "pause: the push token is 64 hex" || bad "pause: the push token is 64 hex"
+is "pause: the push token is 0600" "600" "$(stat -c %a "${PAUSE_DIR}/etc/recording-witness-paused.token" 2>/dev/null)"
+has "pause: the timer is disabled and stopped" "$(cat "${PAUSE_DIR}/log")" "systemctl disable --now pc-recording-witness.timer"
+is "pause: the timer is stopped twice (before the render, after the install)" "2" "$(grep -c 'systemctl disable --now pc-recording-witness.timer' "${PAUSE_DIR}/log")"
+has "pause: the early stop is in the row step (before the Gatus render and the puller)" "$(sed -n '/^recording_witness_paused_item_add() {/,/^}/p' "$PROVISION")" "recording_witness_paused_timer_off"
+lacks "pause: no acceptance run starts the service" "$(cat "${PAUSE_DIR}/log")" "systemctl start"
+has "pause: the red result goes to the paused row" "$(cat "${PAUSE_DIR}/log")" "/api/v1/endpoints/anchor_recording-witness-paused-(un-runnable---see-issue-296)/external?success=false&error=paused%20by%20RECORDING_WITNESS_PAUSED%3D1"
+# t865 A: the paused path still answers "how loud is this box". The literals it
+# prints must be the witness module own defaults (pinned in the python block),
+# so a drift between the shell fallback and Config is red instead of a quiet
+# lie on the one box that cannot run the check to prove otherwise.
+has "pause: the paused path prints the cadence it will use" "$(cat "${PAUSE_DIR}/out")" "witness notify window: renotify=14400s quiet=86400s"
+has "pause: the push authenticates on stdin, not argv" "$(cat "${PAUSE_DIR}/log")" 'header = "Authorization: Bearer <64hex>"'
+lacks "pause: the token never reaches curl's argv" "$(grep '^curl ' "${PAUSE_DIR}/log")" "$(cat "${PAUSE_DIR}/etc/recording-witness-paused.token")"
+has "pause: the run log says how to resume" "$(cat "${PAUSE_DIR}/out")" "Delete the variable and re-apply to resume"
+pause_rc=0; pause_case 1 enabled || pause_rc=$?
+is "pause: a timer still enabled after the disable refuses" "1" "$pause_rc"
+has "pause: the refusal names the enabled timer" "$(cat "${PAUSE_DIR}/out")" "pc-recording-witness.timer is still enabled"
+pause_rc=0; pause_case yes disabled || pause_rc=$?
+is "pause: a value other than unset or 1 refuses" "1" "$pause_rc"
+has "pause: the refusal names the variable" "$(cat "${PAUSE_DIR}/out")" "bad RECORDING_WITNESS_PAUSED"
+pause_rc=0; pause_case "" disabled || pause_rc=$?
+is "pause: unpaused completes" "0" "$pause_rc"
+is "pause: unpaused renders no row" "" "$(cat "${PAUSE_DIR}/items")"
+# A row name is free text an author will edit, so it must not be able to break
+# the file it lands in: a colon-space is invalid inside a YAML plain scalar and
+# " #" starts a comment. On 2026-12-18 one colon in a row name made
+# /etc/gatus/config.yaml unparseable and the public API answered 502 (run
+# 50375161557). The renderer therefore quotes every name it emits, and this case
+# uses a name carrying both offenders.
+sed -n '/^gatus_name_scalar() {/,/^}/p' "$PROVISION" >"${WORK}/name.src"
+sed -n '/^img_gatus_item() {/,/^}/p' "$PROVISION" >>"${WORK}/name.src"
+(
+  # shellcheck disable=SC1091
+  source "${WORK}/name.src"
+  NTFY_TOPIC=""
+  { printf 'endpoints:\n'; img_gatus_item 'retention: keep #1 (dup, 2)' tok-sentinel; } >"${WORK}/name.yaml"
+)
+has "render: a name with a colon and a hash is emitted quoted" "$(cat "${WORK}/name.yaml")" '  - name: "retention: keep #1 (dup, 2)"'
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
+  is "render: the quoted name parses back to exactly itself" 'retention: keep #1 (dup, 2)' \
+    "$(python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["endpoints"][0]["name"])' "${WORK}/name.yaml")"
+else
+  ok "render: the quoted name parses back to exactly itself (skipped: python3+yaml absent)"
+fi
+[ ! -e "${PAUSE_DIR}/etc/recording-witness-paused.token" ] && ok "pause: unpaused removes the push token" || bad "pause: unpaused removes the push token"
+lacks "pause: unpaused touches no timer" "$(cat "${PAUSE_DIR}/log")" "pc-recording-witness.timer"
+witness_on_branch="$(awk '/^case "\$\(recording_witness_state\)" in$/ { f = 1 } f && /^  partial\)$/ { exit } f { print }' "$PROVISION")"
+has "pause: the on-branch pauses when paused" "$witness_on_branch" "if recording_witness_paused; then"
+has "pause: the on-branch calls the pause" "$witness_on_branch" "recording_witness_pause"
+has "pause: the on-branch still accepts when not paused" "$witness_on_branch" "recording_witness_accept"
+has "pause: the row is added before the Gatus render" "$(sed -n '/^img_status_items_add$/,/^# --- BEGIN GATUS EXTERNAL/p' "$PROVISION")" "recording_witness_paused_item_add"
+
 # ---- (i) run-once: ExecMainStatus mapping + invocation freshness + redaction ----
 mkdir -p "${WORK}/state"
 export RECORDING_WITNESS_STATE_DIR="${WORK}/state"
@@ -8701,7 +8798,9 @@ unset FAKE_START_RC FAKE_NO_INVOCATION_BUMP FAKE_NO_STATE_WRITE FAKE_NEW_UPDATED
       FAKE_MERGE_FIRST_START FAKE_RETRY_NO_STATE_WRITE FAKE_START_COUNT_FILE FAKE_SERVICE_ACTIVE_POLLS \
       FAKE_ACTIVE_POLL_FILE FAKE_ACTIVE_STATE FAKE_SLEEP_NOWAIT FAKE_SLEEP_COUNT_FILE FAKE_SLEEP_ARGS_FILE
 seed_state() { # $1 = state, $2 = updated_at (wall clock), $3 = run_seq (default 41)
-  printf '{"version":2,"state":"%s","detail":"sessions=1 uploads=0 audit_objects=3 recordings_objects=1 heartbeat_age=45s recording recordings/%s.tar session %s","updated_at":"%s","run_seq":%s,"last_notify_epoch":0,"signature":"%s"}\n' \
+  # notify_window is the run's own disclosure of the cadence it used (t865 A);
+  # the run-once acceptance prints it, so the fixture models a current record.
+  printf '{"version":2,"state":"%s","detail":"sessions=1 uploads=0 audit_objects=3 recordings_objects=1 heartbeat_age=45s recording recordings/%s.tar session %s","updated_at":"%s","run_seq":%s,"last_notify_epoch":0,"notify_window":{"renotify":14400,"quiet_renotify":86400},"signature":"%s"}\n' \
     "$1" "${SID}" "${SID}" "$2" "${3:-41}" "${SIGNATURE_SEED}" >"${WORK}/state/state.json"
 }
 seed_repair_state() { # $1 = invocation id recorded by an EARLIER repair run
@@ -8743,6 +8842,12 @@ esac
 case "${runonce_out}" in
   *"witness finding signature: ${SIGNATURE_SEED}"*) ok "run-once surfaces the finding signature for pinning" ;;
   *) bad "run-once signature line missing: ${runonce_out}" ;;
+esac
+# t865 A: the run-once acceptance also says the two cadences the RUN used (not
+# the built-in defaults), so one dispatch log answers "how loud is this box".
+case "${runonce_out}" in
+  *"witness notify window: renotify="*) ok "run-once surfaces the cadence the run used (t865 A)" ;;
+  *) bad "run-once notify-window line missing: ${runonce_out}" ;;
 esac
 # Issue #223: the acceptance prints the CURRENT finding identities in the
 # copy-pasteable ACK SPACE form RECORDING_WITNESS_ACK_IDENTITIES takes -
@@ -10599,6 +10704,30 @@ for label, actual, expected in [
                           module.finding_signature("error", []),
                           module.finding_signature("error", []),
                           {module.finding_signature("error", [])}, 86400), True),
+    # t865 A (owner ruling 2026-12-19): the witness pages ONCE when a state
+    # changes and then, for a failure that does not move, at most one "still
+    # failing since T" reminder every FOUR HOURS. The episode rules (#281)
+    # already collapse a broken-witness storm to one push; the window is what
+    # decides how loud the durable break stays after that, and 14400 s is the
+    # ruling. A new cause class inside the window still pages at once.
+    ("the 4h window renotifies a durable error at exactly 14400s",
+     module.should_notify("error", now - 14400, "error", now, 14400, 0, 0,
+                          module.finding_signature("error", ["view-cap"]),
+                          module.finding_signature("error", ["view-cap"]),
+                          frozenset(), 86400, [], frozenset(), False,
+                          ["view-cap"], {"view-cap"}), True),
+    ("the 4h window stays quiet one second inside it",
+     module.should_notify("error", now - 14399, "error", now, 14400, 0, 0,
+                          module.finding_signature("error", ["view-cap"]),
+                          module.finding_signature("error", ["view-cap"]),
+                          frozenset(), 86400, [], frozenset(), False,
+                          ["view-cap"], {"view-cap"}), False),
+    ("a new error cause still pages inside the 4h window",
+     module.should_notify("error", now - 60, "error", now, 14400, 0, 0,
+                          module.finding_signature("error", ["clock-skew", "view-cap"]),
+                          module.finding_signature("error", ["view-cap"]),
+                          frozenset(), 86400, [], frozenset(), False,
+                          ["clock-skew", "view-cap"], {"view-cap"}), True),
     # Issue #223: the acknowledged identity set. The quiet window governs iff
     # EVERY current ACK identity is acked; the change trigger still fires for an
     # identity outside the set. Positional tail: quiet_signatures,
@@ -10687,6 +10816,40 @@ for label, actual, expected in [
 ]:
     if actual is not expected:
         raise SystemExit("should_notify %s: expected %r got %r" % (label, expected, actual))
+# t865 A (owner ruling 2026-12-19): a reminder says SINCE WHEN. The first page
+# of a failure is the state change and carries the run's own detail; every
+# later push of an UNCHANGED non-green state leads with the episode start the
+# record already carries (state_since_epoch, armed on the transition), never
+# with this run's clock - a reminder without a start reads like a new failure,
+# which is exactly the loudness the ruling removes.
+EPISODE_START = now - 7200
+EPISODE_STAMP = module.utc_stamp(
+    datetime.datetime.fromtimestamp(EPISODE_START, datetime.timezone.utc))
+for label, actual, expected in [
+    ("a repeat of an unchanged error leads with the episode start",
+     module.notify_body("error: view cap", "error", "error", EPISODE_START),
+     "still failing since %s\nerror: view cap" % EPISODE_STAMP),
+    ("a repeat of an unchanged alert leads with the episode start",
+     module.notify_body("alert: heartbeat-stale", "alert", "alert", EPISODE_START),
+     "still failing since %s\nalert: heartbeat-stale" % EPISODE_STAMP),
+    ("a state CHANGE is not a reminder",
+     module.notify_body("error: view cap", "error", "alert", EPISODE_START),
+     "error: view cap"),
+    ("a first-ever non-green run is not a reminder",
+     module.notify_body("error: view cap", "error", None, EPISODE_START),
+     "error: view cap"),
+    ("a green body stays the run's own detail",
+     module.notify_body("all checks passed", "ok", "ok", EPISODE_START),
+     "all checks passed"),
+    ("a record with no episode start invents no timestamp",
+     module.notify_body("error: view cap", "error", "error", 0),
+     "error: view cap"),
+    ("a nonsense episode start invents no timestamp either",
+     module.notify_body("error: view cap", "error", "error", None),
+     "error: view cap"),
+]:
+    if actual != expected:
+        raise SystemExit("notify_body %s: expected %r got %r" % (label, expected, actual))
 
 # Config defaults, bounds and pin validation are behavior, not decoration.
 # The six required values are set for these checks only, then restored.
@@ -10705,14 +10868,16 @@ os.environ.update(config_env)
 for name in config_knobs:
     os.environ.pop(name, None)
 config = module.Config()
-if config.renotify != 1800 or config.quiet_renotify != 86400:
+# t865 A (owner ruling 2026-12-19): the reminder cadence for a failure that
+# does not move is FOUR HOURS, not the 30 minutes the witness shipped with.
+if config.renotify != 14400 or config.quiet_renotify != 86400:
     raise SystemExit("window defaults wrong: %r %r" % (config.renotify, config.quiet_renotify))
 config_logs = []
 real_log = module.log
 module.log = config_logs.append
 os.environ["RECORDING_WITNESS_RENOTIFY_SECONDS"] = "0"
-if module.Config().renotify != 1800:
-    raise SystemExit("an out-of-range renotify window must fall back to the default")
+if module.Config().renotify != 14400:
+    raise SystemExit("an out-of-range renotify window must fall back to the default (4h)")
 os.environ["RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS"] = "999999999"
 if module.Config().quiet_renotify != 86400:
     raise SystemExit("an out-of-range quiet window must fall back to the default")
@@ -11199,6 +11364,12 @@ if len(captured) != 1:
     raise SystemExit("repeat alert inside the window must not push, got %d" % len(captured))
 state_path = os.path.join(state_dir, "state.json")
 record = json.load(open(state_path))
+# t865 A: the record discloses the cadence the RUN used (the acceptance prints
+# it, so one dispatch log says how loud the box is). This env sets 1800, so the
+# field must follow the knob rather than restate the built-in default.
+if record.get("notify_window") != {"renotify": 1800, "quiet_renotify": 86400}:
+    raise SystemExit("the record must disclose the cadence this run used: %r"
+                     % (record.get("notify_window"),))
 record["last_notify_epoch"] = int(datetime.datetime.now(datetime.timezone.utc).timestamp()) - 1801
 json.dump(record, open(state_path, "w"))
 codes.append(module.main())
@@ -11224,6 +11395,11 @@ if (record["state"] != "ok"
         or record.get("last_notify_epoch") != 1
         or record.get("last_notify_signature") == sig[0]):
     raise SystemExit("failed recovery must record the ok transition (state_since_run > last_notify_run) without advancing last_notify_epoch/last_notify_signature: %r" % record)
+# t865 A: a failed publish is a FAILURE, and the record says so. The window
+# above proves nothing was advanced; these two fields are how the operator (and
+# the next reader of state.json) can see the witness could not deliver.
+if record.get("publish_failed") is not True or int(record.get("publish_failures") or 0) < 1:
+    raise SystemExit("a failed publish must be recorded as a failure: %r" % record)
 flaky["fail"] = False
 codes.append(module.main())  # next green run retries the recovery push
 if len(captured) != 4:
@@ -11235,6 +11411,8 @@ if captured[-1].headers.get("Tags") != "white_check_mark":
 record = json.load(open(state_path))
 if int(record["last_notify_epoch"]) <= 1:
     raise SystemExit("recovery retry must advance last_notify_epoch")
+if record.get("publish_failed") is not False or record.get("publish_failures") != 0:
+    raise SystemExit("a landed publish must clear the failure record: %r" % record)
 codes.append(module.main())  # one success covers the transition: steady ok silent
 if len(captured) != 4:
     raise SystemExit("steady ok after a landed recovery must not push, got %d" % len(captured))
@@ -12643,7 +12821,8 @@ done
 # green behind a name grep.
 for witness_var in RECORDING_WITNESS_RENOTIFY_SECONDS RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS \
                    RECORDING_WITNESS_QUIET_SIGNATURE RECORDING_WITNESS_ACK_IDENTITIES \
-                   RECORDING_WITNESS_COLD_START_SECONDS RECORDING_WITNESS_SWEEP_SECONDS; do
+                   RECORDING_WITNESS_COLD_START_SECONDS RECORDING_WITNESS_SWEEP_SECONDS \
+                   RECORDING_WITNESS_PAUSED; do
   if grep -q "$witness_var" "${ROOT}/.github/workflows/provision.yml"; then
     ok "provision.yml carries $witness_var"
   else
@@ -12660,7 +12839,8 @@ export TENANT_USER="tenant-sentinel" ANCHOR_HOSTNAME="anchor-sentinel" STATUS_HO
   RECORDING_WITNESS_RENOTIFY_SECONDS="2400" RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS="172800" \
   RECORDING_WITNESS_QUIET_SIGNATURE="${SIGNATURE_SEED}" \
   RECORDING_WITNESS_ACK_IDENTITIES="${ACK_PASS}" \
-  RECORDING_WITNESS_COLD_START_SECONDS="7200" RECORDING_WITNESS_SWEEP_SECONDS="3600"
+  RECORDING_WITNESS_COLD_START_SECONDS="7200" RECORDING_WITNESS_SWEEP_SECONDS="3600" \
+  RECORDING_WITNESS_PAUSED="1"
 eval "$(sed -n 's/^  \(ENV_PREFIX=.*\)$/\1/p' "${ROOT}/.github/scripts/020-provision-anchor.sh")"
 eval "$ENV_PREFIX"
 is "020 ENV_PREFIX passes the renotify window through" "2400" "${RECORDING_WITNESS_RENOTIFY_SECONDS:-}"
@@ -12671,6 +12851,8 @@ is "020 ENV_PREFIX passes the quiet signature through" "${SIGNATURE_SEED}" "${RE
 is "020 ENV_PREFIX passes the acknowledged identity set through" "${ACK_PASS}" "${RECORDING_WITNESS_ACK_IDENTITIES:-}"
 is "020 ENV_PREFIX passes the cold-start window through" "7200" "${RECORDING_WITNESS_COLD_START_SECONDS:-}"
 is "020 ENV_PREFIX passes the sweep interval through" "3600" "${RECORDING_WITNESS_SWEEP_SECONDS:-}"
+# #299: the recorded pause reaches the box (an empty assignment would silently resume the witness).
+is "020 ENV_PREFIX passes the witness pause through" "1" "${RECORDING_WITNESS_PAUSED:-}"
 if grep -q 'tests/recording-witness/run-test.sh' "${ROOT}/.github/workflows/ci.yml"; then
   ok "ci.yml runs the recording-witness harness"
 else

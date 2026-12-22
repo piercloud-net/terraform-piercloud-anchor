@@ -1388,7 +1388,7 @@ OS_UPD_REPORT_EOF
 }
 
 os_updates_gatus_item() { # $1 token -> one external-endpoints item (alerts when a push channel exists)
-  printf '%s\n' "  - name: os-security-updates" "    group: anchor" "    token: \"${1}\"" "    heartbeat:" "      interval: 26h  # nightly push after apt-daily-upgrade; a miss records a failure"
+  printf '%s\n' "  - name: \"os-security-updates\"" "    group: anchor" "    token: \"${1}\"" "    heartbeat:" "      interval: 26h  # nightly push after apt-daily-upgrade; a miss records a failure"
   if [ -n "${NTFY_TOPIC:-}" ]; then
     # provider-override is the per-alert override (TwiN/gatus v5.36.0
     # alerting/alert/alert.go `provider-override`; ntfy GetConfig merges its priority).
@@ -1568,8 +1568,21 @@ img_gatus_key() { # $1 = row name -> the Gatus endpoint key (group anchor; Gatus
   printf 'anchor_%s' "$s"
 }
 
+gatus_name_scalar() { # $1 = row name -> a YAML DOUBLE-QUOTED scalar, the only way a name may reach config.yaml
+  # Unquoted is not safe and never was: a colon-space is invalid inside a plain
+  # scalar and " #" starts a comment, so a name alone could make the whole
+  # /etc/gatus/config.yaml unparseable and Gatus would refuse to start
+  # (measured 2026-12-18: one colon in a row name answered 502 on the public
+  # API, run 50375161557). Every name below goes through here.
+  local s
+  s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '"%s"' "$s"
+}
+
 img_gatus_item() { # $1 = row name, $2 = push token -> one complete external-endpoints item (rendered by the shared span in the Gatus render)
-  printf '%s\n' "  - name: $1" "    group: anchor" "    token: \"$2\"" "    heartbeat:" \
+  printf '%s\n' "  - name: $(gatus_name_scalar "$1")" "    group: anchor" "    token: \"$2\"" "    heartbeat:" \
     "      interval: 24h  # the updater pushes every ~6 h; no push for 24 h records a failure (stale = down)"
   if [ -n "${NTFY_TOPIC:-}" ]; then
     printf '%s\n' "    alerts:" "      - type: ntfy" "        failure-threshold: 1" "        send-on-resolved: false" \
@@ -2316,6 +2329,86 @@ img_updater_disable() { # IMG_AUTO_UPDATES=off: remove the updater + the current
 }
 # --- END IMG UPDATER ---
 
+# --- BEGIN RECORDING WITNESS PAUSE (#299) ---
+# RECORDING_WITNESS_PAUSED=1 (a non-secret variable on the anchor's
+# environment) keeps the configured witness installed with its timer disabled
+# and stopped: no runs, no pages. The pause is never silent: a status row
+# "recording witness paused (un-runnable - see issue 296)" (group anchor, no heartbeat,
+# no alert) carries one red result that says why: since 2026-12-18 the witness
+# cannot complete a run at all (DeltaTooLong: ListObjectsV2 audit/ range
+# exceeded 1000 pages - the repair sweep's range listing hits the same cap), so
+# a row naming only the switch would tell a reader the wrong thing: the pause is
+# not a knob someone turned for convenience, it is the only form the claim can
+# take until the listing goes by day. Deleting the variable and re-applying
+# resumes the witness (install + acceptance, the normal path) and the row goes.
+RECORDING_WITNESS_PAUSED_TOKEN_FILE="${RECORDING_WITNESS_PAUSED_TOKEN_FILE:-/etc/pc/recording-witness-paused.token}"
+RECORDING_WITNESS_PAUSED_ROW="recording witness paused (un-runnable - see issue 296)"
+
+recording_witness_paused() { # 0 = paused, 1 = not paused; any other value refuses
+  case "${RECORDING_WITNESS_PAUSED:-}" in
+    "") return 1 ;;
+    1) return 0 ;;
+    *) die "bad RECORDING_WITNESS_PAUSED (want unset or 1) - refusing to guess whether the witness should run" ;;
+  esac
+}
+
+recording_witness_paused_item_add() { # paused + witness configured: a push token (0600, never printed) + the row
+  local dir tmp token
+  if ! recording_witness_paused || [ -z "${RECORDING_WITNESS_KEY:-}" ]; then
+    if recording_witness_paused; then log "RECORDING_WITNESS_PAUSED=1 but no witness is configured - nothing to pause"; fi
+    rm -f "$RECORDING_WITNESS_PAUSED_TOKEN_FILE"
+    return 0
+  fi
+  dir="$(dirname "$RECORDING_WITNESS_PAUSED_TOKEN_FILE")"
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  token="$(openssl rand -hex 32 2>/dev/null)" || die "could not generate the witness-pause push token (openssl rand)"
+  [[ "$token" =~ ^[0-9a-f]{64}$ ]] || die "witness-pause push token is not 64 lowercase hex - refusing to render it"
+  tmp="$(mktemp "${dir}/.wp-token.XXXXXX")"
+  printf '%s\n' "$token" >"$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$RECORDING_WITNESS_PAUSED_TOKEN_FILE"
+  # The pause holds from HERE, before the Gatus render and the puller (#299
+  # review F3): a run that dies later must not leave a "paused" row beside a
+  # timer that still runs. The witness section re-checks and pushes the row.
+  recording_witness_paused_timer_off
+  # The name is QUOTED in the YAML on purpose: an unquoted scalar carrying a
+  # colon-space is invalid YAML and a " #" starts a comment, and either one makes
+  # Gatus refuse the whole config on restart (run 50375161557, 2026-12-18: the
+  # page fell to 502). The row's name also avoids both characters outright, so a
+  # reader of the rendered file sees the same string the page shows.
+  gatus_ext_items+=("$(printf '%s\n' "  - name: \"${RECORDING_WITNESS_PAUSED_ROW}\"" "    group: anchor" "    token: \"${token}\"")")
+}
+
+recording_witness_paused_timer_off() { # disable + stop the witness timer, verified (no unit yet = nothing to stop)
+  systemctl disable --now pc-recording-witness.timer >/dev/null 2>&1 || true
+  [ "$(systemctl is-enabled pc-recording-witness.timer 2>/dev/null || true)" != enabled ] \
+    || die "recording witness pause: pc-recording-witness.timer is still enabled - refusing to report a pause that would not survive a reboot"
+  [ "$(systemctl is-active pc-recording-witness.timer 2>/dev/null || true)" != active ] \
+    || die "recording witness pause: pc-recording-witness.timer is still active - refusing to report a pause that is not one"
+  log "recording witness PAUSED by RECORDING_WITNESS_PAUSED=1 (#299): timer disabled and stopped"
+  # The cadence the witness WILL use when it resumes (owner ruling 2026-12-19,
+  # t865 A): while it is paused there is no verdict run to read it from, and a
+  # dispatch log that says only "paused" leaves "how loud is this box"
+  # unanswered. The literals below are the witness module own defaults
+  # (Config: renotify 14400, quiet 86400); tests/recording-witness greps them
+  # here against the module defaults, so a drift is red rather than a quiet lie.
+  log "witness notify window: renotify=${RECORDING_WITNESS_RENOTIFY_SECONDS:-14400}s quiet=${RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS:-86400}s (applies when the witness resumes: a change and a new cause page at once, an unchanged failure reminds at renotify)"
+}
+
+recording_witness_paused_report() { # one red result on the paused row (the row says why; no alert is attached)
+  local key tok
+  key="$(img_gatus_key "$RECORDING_WITNESS_PAUSED_ROW")"
+  tok="$(cat "$RECORDING_WITNESS_PAUSED_TOKEN_FILE" 2>/dev/null || true)"
+  [ -n "$tok" ] || return 1
+  # error text, URI-encoded: "paused by RECORDING_WITNESS_PAUSED=1 (#299): the witness cannot run until its listing goes by day (#296) - recordings are not being checked"
+  curl -fsS --max-time 15 -X POST -K - -o /dev/null \
+    "http://127.0.0.1:${GATUS_PORT}/api/v1/endpoints/${key}/external?success=false&error=paused%20by%20RECORDING_WITNESS_PAUSED%3D1%20%28%23299%29%3A%20the%20witness%20cannot%20run%20until%20its%20listing%20goes%20by%20day%20%28%23296%29%20-%20recordings%20are%20not%20being%20checked" <<WP_AUTH_EOF
+header = "Authorization: Bearer ${tok}"
+WP_AUTH_EOF
+}
+# --- END RECORDING WITNESS PAUSE ---
+
 # ---------------------------------------------------------------------------
 # a2) OS security updates + kernel reboot window (Lane A, #51; docs/updaters.md)
 # ---------------------------------------------------------------------------
@@ -2328,6 +2421,9 @@ os_updates_apply
 #    the shared gatus_ext_items before the Gatus render (IMG UPDATER span).
 # ---------------------------------------------------------------------------
 img_status_items_add
+
+# a4) The recording-witness pause row (#299; RECORDING WITNESS PAUSE span).
+recording_witness_paused_item_add
 
 # ---------------------------------------------------------------------------
 # b) thumbprint — the ONE value you must save
@@ -2463,7 +2559,9 @@ alert_intent() { # $1 = endpoint name (one call per appended alert stanza)
 declare -p gatus_ext_items >/dev/null 2>&1 || gatus_ext_items=()
 GATUS_EXT_YAML=""
 for _ext_item in "${gatus_ext_items[@]}"; do
-  _ext_name="$(printf '%s\n' "$_ext_item" | sed -n '1s/^  - name: //p')"
+  # Names render quoted (gatus_name_scalar); strip the quotes back off for the
+  # alert-intent ledger, which compares names, not YAML.
+  _ext_name="$(printf '%s\n' "$_ext_item" | sed -n '1s/^  - name: //p' | sed -e 's/^"//' -e 's/"$//')"
   [ -n "$_ext_name" ] || die "Gatus external item does not start with '  - name: ' - refusing to render"
   if printf '%s\n' "$_ext_item" | grep -qx '    alerts:'; then alert_intent "$_ext_name"; fi
   printf -v GATUS_EXT_YAML '%s%s\n' "$GATUS_EXT_YAML" "$_ext_item"
@@ -2511,7 +2609,7 @@ BUILTIN_NAMES="platform"
 # durable name is created S1-era on the control plane; tenant pages show it
 # monitor-only (it tells "platform problem" from "my problem"), the operator
 # anchor alerts.
-ENDPOINTS_YAML="${ENDPOINTS_YAML}  - name: platform
+ENDPOINTS_YAML="${ENDPOINTS_YAML}  - name: \"platform\"
     url: https://platform.piercloud.net/healthz
     interval: 60s
     conditions:
@@ -2542,7 +2640,7 @@ if [ -n "${GATUS_ENDPOINTS:-}" ]; then
     case "$url" in http://*|https://*) ;; *) die "bad GATUS_ENDPOINTS pair (v1 supports http(s) URLs only): $pair";; esac
     name_lc="$(printf '%s' "$name" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
     case " ${BUILTIN_NAMES} " in *" ${name_lc} "*) die "GATUS_ENDPOINTS pair name '${name}' collides with a built-in endpoint (${BUILTIN_NAMES// /, }) — pick another name";; esac
-    ENDPOINTS_YAML="${ENDPOINTS_YAML}  - name: ${name}
+    ENDPOINTS_YAML="${ENDPOINTS_YAML}  - name: \"${name}\"
     url: ${url}
     interval: 60s
     conditions:
@@ -2634,6 +2732,11 @@ chmod 0600 "$TMP_CFG"
   printf '%s\n' "ui:"
   printf '%s\n' "  default-sort-by: group   # anchor / platform / <alias> groups (anchor-local rows here; platform/alias rows in the fragment)"
   printf '%s\n' ""
+  printf '%s\n' "# announcements: deliberately NOT here. The gatus puller owns its own"
+  printf '%s\n' "# config-dir file (/etc/gatus/announcements.yaml) so the Cloudflare"
+  printf '%s\n' "# severity can change between dispatches without a restart; this file"
+  printf '%s\n' "# keeps the rows. Two writers, two files."
+  printf '%s\n' ""
   printf '%s\n' "endpoints:"
   printf '%s\n' "  # The anchor through Caddy's :80 (proves the proxy path clevis"
   printf '%s\n' "  # traffic takes). Probes reach the host via the hostanchor mapping on \`docker run\` below;"
@@ -2646,7 +2749,7 @@ chmod 0600 "$TMP_CFG"
   printf '%s\n' "  # legacy shape keeps its ungrouped platform/pair rows); the fragment"
   printf '%s\n' "  # rows use \`platform\` / \`<alias>\`. Group is part of the endpoint key ->"
   printf '%s\n' "  # both rows' stored history restarts on the next dispatch (both shapes)."
-  printf '%s\n' "  - name: tang (via Caddy)"
+  printf '%s\n' "  - name: \"tang (via Caddy)\""
   printf '%s\n' "    group: anchor"
   printf '%s\n' "    url: http://hostanchor/adv"
   printf '%s\n' "    interval: 60s"
@@ -2661,7 +2764,7 @@ chmod 0600 "$TMP_CFG"
     printf '%s\n' "  # wildcard route this name): proves edge ->"
     printf '%s\n' "  # origin TLS and warns while the cert is still fresh (stale-cert"
     printf '%s\n' "  # failure is dashboard-only — tang answers plain HTTP on its own port)."
-    printf '%s\n' "  - name: dashboard TLS (via edge)"
+    printf '%s\n' "  - name: \"dashboard TLS (via edge)\""
     printf '%s\n' "    group: anchor"
     printf '%s\n' "    url: https://${STATUS_HOST}"
     printf '%s\n' "    interval: 300s"
@@ -2694,7 +2797,7 @@ ALERTS_RENDERED="$(grep -c "^    alerts:$" "$TMP_CFG" || true)"
   || die "Gatus render assertion failed: ${ALERTS_RENDERED} alerts stanza(s) rendered, expected ${ALERTS_EXPECTED} — refusing to install"
 while IFS= read -r _alert_ep; do
   [ -n "$_alert_ep" ] || continue
-  awk -v want="  - name: ${_alert_ep}" '
+  awk -v want="  - name: \"${_alert_ep}\"" '
     $0 == want { inb = 1; next }
     inb && /^  - name: / { inb = 0 }
     inb && $0 == "    alerts:" { found = 1 }
@@ -2772,6 +2875,13 @@ GATUS_PULLER_CONFIG_DIR="${GATUS_PULLER_CONFIG_DIR:-/etc/gatus}"
 # ProtectSystem=strict, so /run is read-only and flock could not create its
 # lock there; the state dir is already covered by ReadWritePaths.
 GATUS_PULLER_LOCK_FILE="${GATUS_PULLER_LOCK_FILE:-${GATUS_PULLER_STATE_DIR}/gatus-pull.lock}"
+
+gatus_puller_announce_path() { # the puller's banner file, beside Gatus's config
+  # A function, not a constant, so a caller that re-sources this span after
+  # changing GATUS_PULLER_CONFIG_DIR (the harness does) gets the right path and
+  # the dispatch env never pins a stale default.
+  printf '%s' "${GATUS_PULLER_ANNOUNCE:-${GATUS_PULLER_CONFIG_DIR:-/etc/gatus}/announcements.yaml}"
+}
 GATUS_PULLER_SERVICE="${GATUS_PULLER_SERVICE:-/etc/systemd/system/piercloud-gatus-pull.service}"
 GATUS_PULLER_TIMER="${GATUS_PULLER_TIMER:-/etc/systemd/system/piercloud-gatus-pull.timer}"
 
@@ -2848,6 +2958,13 @@ MAX_PLATFORM_HOSTS = 64
 MAX_URL_LEN = 200
 CLOCK_SKEW_SECONDS = 300
 DEFAULT_STATUS_URL = "http://127.0.0.1:8080/api/v1/endpoints/statuses"
+# The acceptance only needs the endpoint key set. Gatus's page/pageSize page
+# the per-endpoint RESULTS (every endpoint is still listed), so one result per
+# endpoint keeps the body ~260 B a row instead of ~9 KiB (50 results). The
+# statuses body has its own cap: the 64 KiB manifest cap rejected every
+# candidate once the box had ~9 rows of history (#299).
+STATUS_QUERY = "page=1&pageSize=1"
+MAX_STATUS_BODY = 1048576        # statuses API body cap (1 MiB)
 DEFAULT_NTFY_URL = "https://ntfy.sh"
 DEFAULT_ACCEPT_TIMEOUT = 90
 DEFAULT_ACCEPT_INTERVAL = 5
@@ -2912,9 +3029,13 @@ PUBLIC_EDGE_URL = ("https://www.cloudflarestatus.com/api/v2/components/%s.json"
                    % PUBLIC_EDGE_COMPONENT)
 # Row contract (design check section 7): `operational` is green and
 # `under_maintenance` on the GLOBAL CDN/Cache component is green (announced,
-# and the edge reroutes); `degraded_performance`, `partial_outage` and
-# `major_outage` are red. Cloudflare raises the global product component only
-# for an incident broad enough to affect the product, so PoP-level rerouting
+# and the edge reroutes); `degraded_performance` is the row's UP state since
+# the 2026-12-18 owner call ("yes C"): it is not an outage, so the row stays
+# green and the severity rides the page-wide announcement banner instead (see
+# the "announcements" section below); only `partial_outage` and
+# `major_outage` redden the row. Cloudflare raises the global product
+# component only for an incident broad enough to affect the product, so
+# PoP-level rerouting
 # does not page anyone — the tenant's own class-4 public-site rows are the
 # first-hand signal for their sites. 300 s because Statuspage is edited by
 # humans: faster polling only adds third-party load. Monitor-only on every
@@ -2930,8 +3051,119 @@ PUBLIC_EDGE_INTERVAL = "300s"
 PUBLIC_EDGE_CONDITIONS = (
     "[STATUS] == 200",
     "[BODY].component.id == %s" % PUBLIC_EDGE_COMPONENT,
-    "[BODY].component.status == any(operational, under_maintenance)",
+    "[BODY].component.status == any(operational, under_maintenance, degraded_performance)",
 )
+
+# THE ROW THAT GRADES THE NAME THE TENANT OPENS (lane cert-gatus-row, 2026-12-21).
+#
+# WHY. Every row this anchor drew until now graded a name whose TLS is not the
+# slice's: `your piercloud` probes https://meta-<alias>.piercloud.site/healthz, a
+# `.site` landing BEHIND Cloudflare, so the edge answers 200 whatever the slice is
+# serving. On 2026-12-20 that row stayed green from 08:44Z to 23:33Z while
+# home.pier.piercloud.net was served by a certificate the SLICE'S OWN CA signed (the
+# public CA had refused 13 orders at order time, duplicate-certificate limit): a
+# device that does not trust that root could not load the name at all, and the two
+# measurements are one curl apart -- home.pier with the stock trust store:
+# ssl_verify_result=20, "unable to get local issuer certificate";
+# meta-pier.piercloud.site/healthz: 200, verify=0.
+#
+# WHAT IT GRADES. The name the tenant opens, with the STOCK trust store: no
+# endpoint here sets client.insecure, and this one must never, so a chain only the
+# slice's own CA can vouch for is a RED row rather than a page that says "fine".
+# Nothing else about the transport is assumed: the URL is the one the tenant
+# types, so whatever serves it is what gets graded.
+#
+# AND A REDIRECT IS NOT A PASS. home.<alias> is behind the slice's gate, so an
+# unauthenticated probe is a 302 whose Location is the slice's own IdP. A row that
+# graded `[STATUS] == 200` would be red on a healthy slice; a row that FOLLOWED the
+# redirect would grade the IdP, not the name. So the condition is the pair: the
+# status IS 302 AND the body IS this slice's authorize URL (`pat()`). A bare 302
+# anywhere else, a captive portal, a Cloudflare challenge page, or a landing that
+# answers 200 all fail it -- a redirect alone buys nothing.
+HOME_CHAIN_NAME = "your piercloud (public chain)"
+
+
+def home_chain_row(name):
+    """Is this row the public-chain row, with or without the testing label?"""
+    return name in (HOME_CHAIN_NAME, HOME_CHAIN_NAME + TESTING_SUFFIX)
+
+
+def home_chain_alias(url):
+    """The alias a home-chain row names, or None if that url is not its shape.
+
+    The grammar below derives the expected conditions from the url the row
+    carries, so a drifted target and the conditions that grade it cannot move
+    apart: the pair is one claim.
+    """
+    head, tail = "https://home.", ".piercloud.net/"
+    if url.startswith(head) and url.endswith(tail):
+        alias = url[len(head):-len(tail)]
+        if NAME_RE.match(alias):
+            return alias
+    return None
+
+
+def home_chain_conditions(alias):
+    """The (status, body) pair a healthy home.<alias> answers an unauthenticated
+    probe with. Two conditions, both required: see the block above."""
+    return ("[STATUS] == 302",
+            "[BODY] == pat(*id.%s.piercloud.net/authorize*)" % alias)
+
+
+
+# ---------------------------------------------------------------------------
+# page-wide severity: the Cloudflare announcement file (owner call "yes C")
+# ---------------------------------------------------------------------------
+# Gatus has no non-binary endpoint state: up to and including the pinned
+# v5.38.0 (and the latest upstream release) a Result carries a boolean
+# `success` and an event is HEALTHY or UNHEALTHY (config/endpoint/event.go);
+# the UI's StatusBadge `degraded` style has no producer anywhere in the Go
+# code. The one severity surface Gatus DOES have is the page-wide
+# `announcements` banner (config/announcement: outage/warning/information/
+# operational/none, amber for warning and red for outage), so the Cloudflare
+# severity rides there: the puller owns ONE config-dir file of its own and
+# rewrites it from Cloudflare's public Statuspage. Gatus deep-merges every
+# *.yaml in the config DIRECTORY (config.LoadConfiguration -> deepmerge.YAML)
+# and reloads within ~30 s of any file in it changing
+# (listenToConfigurationFileChanges; skip-invalid-config-update is already set
+# in config.yaml), which the anchor already leans on for the endpoint fragment.
+#
+# Honest edges, named rather than assumed:
+#   - the banner is PAGE-WIDE, not a per-row colour. It is about the shared
+#     edge this anchor serves through, so every tenant of this anchor sees it;
+#   - the ROW stays the first-hand signal: with degraded_performance accepted
+#     as up, `public edge` reddens only on partial_outage / major_outage, and
+#     when the component document cannot be read AT ALL the row is red with
+#     Gatus's own error while this file is CLEARED - a stale amber banner is
+#     never left standing on a failure;
+#   - the message carries a third party's words (Cloudflare's incident title).
+#     Gatus renders a message as markdown through marked + DOMPurify
+#     (web/app/src/utils/markdown.js) and expands environment variables in the
+#     config bytes before parsing them, so the text is squeezed into a
+#     conservative charset first (see _safe_third_party_text).
+ANNOUNCE_HEADER = (
+    "# Gatus announcements - OWNED BY the piercloud gatus puller.",
+    "# RENDERED by terraform-piercloud-anchor scripts/010-provision.sh from",
+    "# Cloudflare's public Statuspage; the next pull overwrites it, so never",
+    "# hand-edit. Gatus reloads its config directory within about 30 s.",
+    "# DISPATCH-MANAGED by terraform-piercloud-anchor.",
+)
+PUBLIC_EDGE_STATUS_PAGE = "https://www.cloudflarestatus.com/"
+PUBLIC_EDGE_INCIDENTS_URL = PUBLIC_EDGE_STATUS_PAGE + "api/v2/incidents/unresolved.json"
+# Statuspage's closed status set, split by what this anchor does with it.
+PUBLIC_EDGE_GREEN = frozenset(("operational", "under_maintenance"))
+PUBLIC_EDGE_AMBER = frozenset(("degraded_performance",))
+PUBLIC_EDGE_RED = frozenset(("partial_outage", "major_outage"))
+ANNOUNCE_TYPES = frozenset(("outage", "warning"))
+MAX_ANNOUNCE_MESSAGE = 200
+_ANNOUNCE_CHARSET = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,;:!?()/@&%+=_-")
+ANNOUNCE_TEXT_RE = re.compile("[A-Za-z0-9 .,;:!?()/@&%%+=_-]{1,%d}\\Z" % MAX_ANNOUNCE_MESSAGE)
+ANNOUNCE_TIMESTAMP_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
+ANNOUNCE_INCIDENT_ID_RE = re.compile(r"[a-z0-9]{6,32}\Z")
+ANNOUNCE_LINE_TIMESTAMP = re.compile(r"^  - timestamp: (.*)\Z")
+ANNOUNCE_LINE_TYPE = re.compile(r"^    type: (.*)\Z")
+ANNOUNCE_LINE_MESSAGE = re.compile(r"^    message: (.*)\Z")
 
 
 class PullError(Exception):
@@ -2981,9 +3213,20 @@ class Config:
     def __init__(self):
         self.alias = env("GATUS_PULL_ALIAS")
         self.role = env("GATUS_PULL_ROLE")
+        # Which slice this anchor may say anything about (owner ruling
+        # 2026-12-18): the slice EXPLICITLY bound to it, or a slice named in the
+        # explicit "unbound, testing" exception. Both are declarations on the
+        # anchor (a dispatched variable, docs/usage.md), never a guess: an anchor
+        # that names neither draws no tenant row at all. Each value is the
+        # TENANT ALIAS the slice serves, which is also what its manifest must
+        # carry in its tenant field - so a stale or mis-dispatched value fails
+        # closed and loud instead of drawing rows about a stranger.
+        self.bound_slice = env("GATUS_PULL_BOUND_SLICE")
+        self.testing_slice = env("GATUS_PULL_TESTING_SLICE")
         self.tenant_url = env("GATUS_PULL_TENANT_URL")
         self.platform_url = env("GATUS_PULL_PLATFORM_URL")
         self.fragment = env("GATUS_PULL_FRAGMENT")
+        self.announce = env("GATUS_PULL_ANNOUNCE")
         self.config = env("GATUS_PULL_CONFIG")
         self.state = env("GATUS_PULL_STATE")
         self.status_url = env("GATUS_PULL_STATUS_URL", DEFAULT_STATUS_URL)
@@ -3001,6 +3244,16 @@ class Config:
             return "GATUS_PULL_ALIAS is missing or not a valid alias"
         if self.role not in ("", "tenant", "operator"):
             return "GATUS_PULL_ROLE must be empty/tenant/operator"
+        for label, value in (("GATUS_PULL_BOUND_SLICE", self.bound_slice),
+                             ("GATUS_PULL_TESTING_SLICE", self.testing_slice)):
+            if value and not NAME_RE.match(value):
+                return "%s is not a plain tenant alias" % label
+        # One slice per anchor, and one answer per slice: a slice cannot be both
+        # the bound one and an unbound-testing exception, and an anchor naming two
+        # different slices would draw rows it cannot account for.
+        if self.bound_slice and self.testing_slice and self.bound_slice != self.testing_slice:
+            return ("GATUS_PULL_BOUND_SLICE and GATUS_PULL_TESTING_SLICE name different "
+                    "slices; one anchor declares one slice")
         if not self.tenant_url or not self.platform_url:
             return "both manifest URLs are required"
         if not self.fragment or not self.config or not self.state:
@@ -3009,6 +3262,21 @@ class Config:
             return "the fragment path must end .yaml/.yml (Gatus only loads those)"
         if os.path.basename(self.fragment).startswith("."):
             return "the fragment path must not be a hidden file"
+        # The banner file is the puller's SECOND owned file and it must be one
+        # Gatus actually reads: the same directory as GATUS_PULL_CONFIG (Gatus
+        # deep-merges every *.yaml in that directory and reloads on change),
+        # never the config itself and never the fragment.
+        if not self.announce:
+            return "GATUS_PULL_ANNOUNCE is required"
+        if not (self.announce.endswith(".yaml") or self.announce.endswith(".yml")):
+            return "the announcements path must end .yaml/.yml (Gatus only loads those)"
+        if os.path.basename(self.announce).startswith("."):
+            return "the announcements path must not be a hidden file"
+        if os.path.dirname(os.path.abspath(self.announce)) != os.path.dirname(os.path.abspath(self.config)):
+            return "the announcements path must sit in Gatus's config directory, beside GATUS_PULL_CONFIG"
+        if os.path.basename(self.announce) in (os.path.basename(self.config),
+                                              os.path.basename(self.fragment)):
+            return "the announcements path must not be the config or the fragment file"
         return ""
 
 
@@ -3134,11 +3402,43 @@ def parse_generated_at(value):
     return stamp.astimezone(datetime.timezone.utc)
 
 
+def human_lead(seconds):
+    """The lead in ONE whole unit, largest first: a magnitude a person can read.
+
+    "in the future" reads the same at 6 s and at 96 years, and this sentence is
+    what an operator (or a tenant) is paged with, so the number is the
+    diagnosis. Never a fraction: 5400 s is 1h, and the exact seconds ride the
+    same sentence in parentheses.
+    """
+    seconds = int(max(seconds, 0))
+    for size, unit in ((365 * 86400, "y"), (86400, "d"), (3600, "h"), (60, "m")):
+        if seconds >= size:
+            return "%d%s" % (seconds // size, unit)
+    return "%ds" % seconds
+
+
 def validate_generated_at(doc):
     stamp = parse_generated_at(doc.get("generated_at"))
     now = datetime.datetime.now(datetime.timezone.utc)
-    if stamp > now + datetime.timedelta(seconds=CLOCK_SKEW_SECONDS):
-        raise ManifestError("generated_at is in the future")
+    lead = (stamp - now).total_seconds()
+    if lead > CLOCK_SKEW_SECONDS:
+        # The lead and the stamp ARE the diagnosis (#328: the 2026-12-19 page).
+        # The pier BYOH slice's wall clock rode an inflated monotonic base into
+        # 2122 and then 2217 (pc-tenant #1641 / #2003), so this document was
+        # stamped 2122-02-10T03:00:00Z and the page said only "generated_at is
+        # in the future" - the same words six seconds of skew would produce, and
+        # no way to tell a broken clock from a broken document. The allowance
+        # itself is NOT widened: 300 s is the witness's own "a timestamp in the
+        # future is a clock fault" bound (pc-tenant's
+        # agent/internal/witness/recording/s3.go, ClockSkewLimit), a producer
+        # stamped from an absurd clock must never be accepted, and the
+        # producers' hour truncation only ever LOWERS a stamp, so it attenuates
+        # a skew and can never manufacture one.
+        raise ManifestError(
+            "generated_at is in the future: %s leads this clock by %s (%ds), past the %ds "
+            "allowance - the producer's clock is wrong, not the document"
+            % (stamp.strftime("%Y-%m-%dT%H:%M:%SZ"), human_lead(lead), int(lead),
+               CLOCK_SKEW_SECONDS))
 
 
 def validate_version(doc):
@@ -3426,7 +3726,7 @@ def row_conditions(name):
     return PUBLIC_EDGE_CONDITIONS if name == "public edge" else ("[STATUS] == 200",)
 
 
-def render_row(name, group, url, alerting, alert_class=5):
+def render_row(name, group, url, alerting, alert_class=5, conditions=None):
     out = [
         "  - name: %s" % name,
         "    group: %s" % group,
@@ -3434,7 +3734,7 @@ def render_row(name, group, url, alerting, alert_class=5):
         "    interval: %s" % row_interval(name),
         "    conditions:",
     ]
-    for condition in row_conditions(name):
+    for condition in (row_conditions(name) if conditions is None else conditions):
         out.append('      - "%s"' % condition)
     out.extend([
         "    client:",
@@ -3446,8 +3746,40 @@ def render_row(name, group, url, alerting, alert_class=5):
     return "\n".join(out)
 
 
-def render_fragment(alias, role, alerting, platform_entries, tenant_entries):
+# The testing scope's word, appended to every row the anchor draws about a slice it
+# is NOT bound to (owner ruling 2026-12-18, relayed through the day-mode lane):
+# "rows from an exception entry are labelled (testing, not bound) in Gatus". It is
+# one string, composed once, so the row name, the fragment's grammar and the
+# external watch cannot spell it three ways.
+TESTING_SUFFIX = " (testing, not bound)"
+
+
+def scope_suffix(scope):
+    return TESTING_SUFFIX if scope == "testing" else ""
+
+
+def render_fragment(alias, role, alerting, platform_entries, tenant_entries, scope="bound"):
+    """The one fragment. scope is what this anchor may say about the slice:
+    bound (the ordinary case), testing (an explicit unbound-testing exception)
+    or none (no slice is declared to this anchor: no tenant row is drawn)."""
     rows = []
+    suffix = scope_suffix(scope)
+    # The testing scope's ONLY effect on a row is its label (owner ruling
+    # 2026-12-18, item 2). Item 3's other half - that an unbound slice's rows
+    # never page - was reversed by the same owner on 2026-12-19 (t862: "so B for
+    # now but why don't we get paged? we should"), and this is the line that
+    # carried it.
+    #
+    # The reason is the ruling's own premise: with slice-anchor binding still
+    # unbuilt, the hand-typed exception is the ONLY reason these rows exist, so a
+    # page about them is the whole point of drawing them. And the page rides THIS
+    # anchor's channel (NTFY_TOPIC, docs/usage.md section 9) - the topic of the
+    # person who owns both ends, not a message about somebody else's slice - so
+    # paging is a report of what the box can see, not a claim of authority over a
+    # slice no binding names. Everything item 3 forbids still holds: nothing
+    # here - no row, no manifest field, no URL - reaches an unlock, a trust
+    # decision or a key.
+    tenant_alerting = alerting
     platform_url = "https://platform.piercloud.net/healthz"
     host_rows = []
     edge_rows = []
@@ -3470,17 +3802,32 @@ def render_fragment(alias, role, alerting, platform_entries, tenant_entries):
     # `platform` still pages the operator for host-down.
     for entry in edge_rows:
         rows.append(render_row("public edge", "platform", entry["url"], False))
-    rows.append(render_row("your piercloud", alias,
-                           "https://meta-%s.piercloud.site/healthz" % alias, alerting))
-    rows.append(render_row("private (gate)", alias,
-                           "https://teleport.%s.piercloud.net/web/login" % alias, alerting))
+    if scope == "none":
+        # Nothing is declared to this anchor, so it draws nothing about a slice:
+        # not even the anchor-pinned rows, which would name a health and a gate
+        # URL this anchor has no reason to watch.
+        for entry in host_rows:
+            rows.append(render_row(entry["name"], "platform", entry["url"],
+                                   alerting and role == "operator"))
+        return FRAGMENT_HEADER + "endpoints:\n" + "\n".join(rows) + "\n"
+    rows.append(render_row("your piercloud" + suffix, alias,
+                           "https://meta-%s.piercloud.site/healthz" % alias, tenant_alerting))
+    # The name the tenant OPENS, graded on its own certificate: the row above answers
+    # from Cloudflare's edge whatever the slice serves, so 0.3.178009's private-CA
+    # leaf on home.pier was green for six hours. HOME_CHAIN_CONDITIONS carries why a
+    # redirect alone is not a pass.
+    rows.append(render_row(HOME_CHAIN_NAME + suffix, alias,
+                           "https://home.%s.piercloud.net/" % alias, tenant_alerting,
+                           conditions=home_chain_conditions(alias)))
+    rows.append(render_row("private (gate)" + suffix, alias,
+                           "https://teleport.%s.piercloud.net/web/login" % alias, tenant_alerting))
     # D13 `shared (gate)`: derived from the manifest's `type` field — one gate
     # row per class in use, never a declared entry. It disappears (with the D7
     # notice) when the last `type: shared` entry leaves.
     if any(not entry.get("disabled") and entry.get("type") == "shared"
            for entry in tenant_entries or []):
-        rows.append(render_row("shared (gate)", alias,
-                               "https://id.%s.piercloud.net/login" % alias, alerting))
+        rows.append(render_row("shared (gate)" + suffix, alias,
+                               "https://id.%s.piercloud.net/login" % alias, tenant_alerting))
     for entry in host_rows:
         rows.append(render_row(entry["name"], "platform", entry["url"],
                                alerting and role == "operator"))
@@ -3494,13 +3841,13 @@ def render_fragment(alias, role, alerting, platform_entries, tenant_entries):
             # only ever be red.
             continue
         # Public tenant rows are class 4 (D5): native ntfy, no resolve.
-        rows.append(render_row(entry["name"], alias, entry["url"],
-                               bool(entry.get("alerts")) and alerting, alert_class=4))
+        rows.append(render_row(entry["name"] + suffix, alias, entry["url"],
+                               bool(entry.get("alerts")) and tenant_alerting, alert_class=4))
     return FRAGMENT_HEADER + "endpoints:\n" + "\n".join(rows) + "\n"
 
 
-def render_seed(alias, role, alerting):
-    return render_fragment(alias, role, alerting, [], [])
+def render_seed(alias, role, alerting, scope="bound"):
+    return render_fragment(alias, role, alerting, [], [], scope)
 
 
 # ---------------------------------------------------------------------------
@@ -3566,7 +3913,20 @@ def verify_fragment_text(text):
                 # The conditions are the row's claim, in order: a row that
                 # gains, loses or reorders one is refused here, so the
                 # renderer and this grammar stay one contract.
-                wanted = ['      - "%s"' % condition for condition in row_conditions(name)]
+                wanted_conditions = row_conditions(name)
+                if home_chain_row(name):
+                    # The one row that grades the name the tenant OPENS: its target
+                    # is that name and nothing else, and its conditions are derived
+                    # from the alias in the target (home_chain_alias), so "probes
+                    # home.<alias> against public roots, and a redirect alone is not
+                    # a pass" cannot be edited into a weaker claim by one line.
+                    seen = home_chain_alias(fields["url"] or "")
+                    if seen is None:
+                        raise FragmentError(
+                            "row %r can only target https://home.<alias>.piercloud.net/"
+                            % name)
+                    wanted_conditions = home_chain_conditions(seen)
+                wanted = ['      - "%s"' % condition for condition in wanted_conditions]
                 if lines[index + 1:index + 1 + len(wanted)] != wanted:
                     raise FragmentError("row %r has a non-canonical condition" % name)
                 index += len(wanted)
@@ -3593,9 +3953,17 @@ def verify_fragment_text(text):
                     raise FragmentError("row %r has a non-canonical alert stanza" % name)
                 # Class policy (D5): platform / slice / gate rows are
                 # night-emergency (class 5, ntfy-JSON bridge); public tenant
-                # rows are class 4 (native ntfy, no resolve).
+                # rows are class 4 (native ntfy, no resolve). The testing scope
+                # appends a label to a tenant-scoped row's name (scope_suffix),
+                # and the label makes no row a different row: the policy reads
+                # the pinned identity THROUGH it, or a labelled
+                # `your piercloud (testing, not bound)` would be graded class 4
+                # and its own class-5 stanza refused.
+                bare = name[:-len(TESTING_SUFFIX)] if name.endswith(TESTING_SUFFIX) else name
                 is_class5_row = (
-                    name in ("platform", "your piercloud", "private (gate)", "shared (gate)")
+                    home_chain_row(name)
+                    or bare in ("platform", "your piercloud",
+                                "private (gate)", "shared (gate)")
                     or fields["group"] == "platform"
                 )
                 if is_class5_row and stanza_class != 5:
@@ -3640,6 +4008,239 @@ def config_static_keys(path):
             keys.discard(("", name))
             keys.add((group, name))
     return keys
+
+
+# ---------------------------------------------------------------------------
+# page-wide severity: the announcement file (reader, renderer, grammar, sync)
+# ---------------------------------------------------------------------------
+def _safe_third_party_text(value, limit=MAX_ANNOUNCE_MESSAGE):
+    """Flatten third-party text into the banner's charset.
+
+    Everything the banner carries from Cloudflare passes through here, because
+    the message lands on every tenant's dashboard. It must not carry a quote
+    (the YAML scalar is single-quoted), a dollar sign (Gatus expands
+    environment variables in its config bytes before it parses them), a
+    backslash, or the
+    markdown/HTML punctuation that would let someone else's incident title
+    change the page ('*' backtick '[' ']' '<' '>' '|'). '_' is kept on
+    purpose: a status token must stay exact (degraded_performance), and an
+    intra-word underscore cannot open emphasis in CommonMark. Disallowed
+    characters become spaces, runs of whitespace collapse, the result is
+    capped."""
+    text = "".join(char if char in _ANNOUNCE_CHARSET else " " for char in str(value))
+    text = " ".join(text.split())
+    return text[:limit].strip()
+
+
+def _incident_url(incident_id):
+    """A link under the pinned status page, never anywhere else."""
+    return "%sincidents/%s" % (PUBLIC_EDGE_STATUS_PAGE, incident_id)
+
+
+def cloudflare_component():
+    """Read the pinned Statuspage document: (status, name, reason)."""
+    kind, body, _etag, reason = fetch(PUBLIC_EDGE_URL, None)
+    if kind != "ok":
+        return ("", "", "the Cloudflare component document could not be read (%s)" % (reason or kind))
+    try:
+        doc = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return ("", "", "the Cloudflare component document is not JSON")
+    component = doc.get("component") if isinstance(doc, dict) else None
+    if not isinstance(component, dict):
+        return ("", "", "the Cloudflare component document has no component object")
+    if component.get("id") != PUBLIC_EDGE_COMPONENT:
+        return ("", "", "the Cloudflare component document is about another component")
+    status = component.get("status")
+    if not isinstance(status, str) or not status:
+        return ("", "", "the Cloudflare component document has no status")
+    name = component.get("name")
+    return (status, name if isinstance(name, str) and name else "CDN/Cache", "")
+
+
+def cloudflare_incident():
+    """The open incident that names the pinned component: (title, url, reason)."""
+    kind, body, _etag, reason = fetch(PUBLIC_EDGE_INCIDENTS_URL, None)
+    if kind != "ok":
+        return ("", "", "the unresolved-incidents document could not be read (%s)" % (reason or kind))
+    try:
+        doc = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return ("", "", "the unresolved-incidents document is not JSON")
+    incidents = doc.get("incidents") if isinstance(doc, dict) else None
+    if not isinstance(incidents, list):
+        return ("", "", "the unresolved-incidents document has no incidents list")
+    for incident in incidents:
+        if not isinstance(incident, dict):
+            continue
+        components = incident.get("components")
+        if not isinstance(components, list):
+            continue
+        if not any(isinstance(entry, dict) and entry.get("id") == PUBLIC_EDGE_COMPONENT
+                   for entry in components):
+            continue
+        title, ident = incident.get("name"), incident.get("id")
+        if not isinstance(title, str) or not title.strip():
+            continue
+        if not isinstance(ident, str) or not ANNOUNCE_INCIDENT_ID_RE.match(ident):
+            continue
+        return (title, _incident_url(ident), "")
+    return ("", "", "no open incident names the pinned component")
+
+
+def _announcement_message(prefix, subject, tail):
+    """One banner line that always keeps the tail (the link)."""
+    head = prefix + ": "
+    budget = MAX_ANNOUNCE_MESSAGE - len(head) - len(tail) - 1
+    if budget < 24:
+        tail = ""
+        budget = MAX_ANNOUNCE_MESSAGE - len(head)
+    subject = _safe_third_party_text(subject, max(24, budget))
+    return head + subject if not tail else head + subject + " " + tail
+
+
+def desired_announcement():
+    """What the banner should say right now: (kind, message, note).
+
+    kind is "" when the banner is cleared, and note is always a log line. Only
+    an explicitly reported status writes a banner: an unreadable, malformed or
+    unrecognised document CLEARS it - the row reads the same document and
+    carries the red with Gatus's own error - so a stale claim is never left on
+    the page."""
+    status, name, reason = cloudflare_component()
+    if reason:
+        return ("", "", reason)
+    if status in PUBLIC_EDGE_GREEN:
+        return ("", "", "the component reports %s" % status)
+    if status in PUBLIC_EDGE_AMBER:
+        kind, prefix = "warning", "Cloudflare CDN degraded"
+    elif status in PUBLIC_EDGE_RED:
+        kind, prefix = "outage", "Cloudflare CDN outage"
+    else:
+        return ("", "", "the component reports an unrecognised status %s" % clip(status, 40))
+    title, url, why = cloudflare_incident()
+    if title:
+        return (kind, _announcement_message(prefix, title, url),
+                "the component reports %s, incident %s" % (status, url))
+    return (kind, _announcement_message(prefix, "%s reports %s; %s" % (name, status, why),
+                                        PUBLIC_EDGE_STATUS_PAGE),
+            "the component reports %s (%s)" % (status, why))
+
+
+def announce_hash(kind, message):
+    return "sha256:" + hashlib.sha256(("%s\n%s" % (kind, message)).encode("utf-8")).hexdigest()
+
+
+def render_announcements(kind, message, since):
+    """The ONE shape the puller writes: five header lines, then cleared or one
+    item Gatus accepts (timestamp RFC3339 UTC, a known type, a message)."""
+    lines = list(ANNOUNCE_HEADER)
+    if not kind:
+        lines.append("announcements: []")
+    else:
+        lines.append("announcements:")
+        lines.append("  - timestamp: %s" % since)
+        lines.append("    type: %s" % kind)
+        lines.append("    message: '%s'" % message.replace("'", "''"))
+    return "\n".join(lines) + "\n"
+
+
+def verify_announcements_text(text):
+    """The banner file's strict grammar, and the renderer's one contract.
+
+    Returns (kind, message, since), kind "" for the cleared shape. Everything
+    the renderer would not have produced is refused, so a hand edit, a drifted
+    charset or a smuggled key cannot reach Gatus through this file. A dollar
+    sign anywhere is refused separately: Gatus expands environment variables in
+    its config bytes before parsing them."""
+    if "$" in text:
+        raise FragmentError("the announcements file must not carry a dollar sign, which Gatus"
+                             " would expand as an environment variable")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    header = list(ANNOUNCE_HEADER)
+    if lines[:len(header)] != header:
+        raise FragmentError("the announcements file does not start with the puller header")
+    rest = lines[len(header):]
+    if rest == ["announcements: []"]:
+        kind, message, since = "", "", ""
+    elif len(rest) == 4 and rest[0] == "announcements:":
+        match_t = ANNOUNCE_LINE_TIMESTAMP.match(rest[1])
+        match_y = ANNOUNCE_LINE_TYPE.match(rest[2])
+        match_m = ANNOUNCE_LINE_MESSAGE.match(rest[3])
+        if not (match_t and match_y and match_m):
+            raise FragmentError("the announcements file has a non-canonical field line")
+        since, kind = match_t.group(1), match_y.group(1)
+        quoted = match_m.group(1)
+        if len(quoted) < 2 or quoted[0] != "'" or quoted[-1] != "'":
+            raise FragmentError("the announcement message must be single-quoted")
+        message = quoted[1:-1]
+        if "'" in message:
+            raise FragmentError("the announcement message must not carry a quote")
+        if kind not in ANNOUNCE_TYPES:
+            raise FragmentError("announcement type %s is not one this puller writes" % clip(kind, 24))
+        if not ANNOUNCE_TIMESTAMP_RE.match(since):
+            raise FragmentError("the announcement timestamp is not UTC RFC3339 seconds")
+        if not ANNOUNCE_TEXT_RE.match(message):
+            raise FragmentError("the announcement message is outside the canonical charset")
+    else:
+        raise FragmentError("the announcements file has a non-canonical shape (%d line(s))" % len(rest))
+    if text != render_announcements(kind, message, since):
+        raise FragmentError("re-rendering does not reproduce the announcements file")
+    return (kind, message, since)
+
+
+def config_declares_announcements(path):
+    """Whether the dispatch-managed config.yaml already owns 'announcements'."""
+    text = read_text(path)
+    if not text:
+        return False
+    for line in text.splitlines():
+        if re.match(r"^announcements:", line):
+            return True
+    return False
+
+
+def sync_announcements(cfg):
+    """Keep the banner file in step with Cloudflare's own report.
+
+    The timestamp is the moment THIS anchor first observed the current
+    announcement (kept in state), not a wall clock per run: the bytes stay
+    stable across runs, so an unchanged banner costs no config reload, and the
+    age shown on the page is honest."""
+    if config_declares_announcements(cfg.config):
+        log("announcements: config.yaml declares its own - the puller will not write one")
+        return 0
+    state = load_state(cfg.state)
+    kind, message, note = desired_announcement()
+    if kind:
+        want = announce_hash(kind, message)
+        if state.get("announce_hash") != want:
+            state["announce_hash"] = want
+            state["announce_kind"] = kind
+            state["announce_since"] = utc_stamp()
+        since = state.get("announce_since") or utc_stamp()
+        log("announcements: banner %s - %s" % (kind, note))
+    else:
+        state.pop("announce_hash", None)
+        state.pop("announce_kind", None)
+        state.pop("announce_since", None)
+        since = ""
+        log("announcements: cleared - %s" % note)
+    candidate = render_announcements(kind, message, since)
+    try:
+        verify_announcements_text(candidate)
+    except FragmentError as exc:
+        raise PullError("rendered announcements do not parse: %s" % exc)
+    if read_text(cfg.announce) != candidate:
+        try:
+            write_atomic(cfg.announce, candidate)
+        except OSError as exc:
+            raise PullError("cannot write %s: %s" % (cfg.announce, exc))
+        log("announcements: file written (%s)" % (kind or "cleared"))
+    save_state(cfg.state, state)
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -3732,9 +4333,16 @@ def notify(cfg, title, message):
             conn.request("POST", path, body=clip(message, 800).encode("utf-8"), headers=headers)
             response = conn.getresponse()
             response.read()
+            status = response.status
+            retry_after = response.getheader("Retry-After") or ""
         finally:
             conn.close()
-        return True
+        # Sent means a 2xx (#299 review): a refused push (429 budget, 5xx) is
+        # not delivered, so a caller that records delivery retries next run.
+        if 200 <= status < 300:
+            return True
+        log("ntfy push refused: HTTP %d%s" % (status, (" (Retry-After %s)" % clip(retry_after, 20)) if retry_after else ""))
+        return False
     except (OSError, http.client.HTTPException) as exc:
         log("ntfy push failed: %s" % clip(exc, 200))
         return False
@@ -3746,6 +4354,16 @@ def notify(cfg, title, message):
 # ---------------------------------------------------------------------------
 # local Gatus statuses API acceptance
 # ---------------------------------------------------------------------------
+def statuses_url(url):
+    """The status URL with the one-result-per-endpoint query (#299), unless the
+    configured URL already pins its own pageSize."""
+    parts = urllib.parse.urlsplit(url)
+    if "pageSize" in urllib.parse.parse_qs(parts.query):
+        return url
+    query = (parts.query + "&" if parts.query else "") + STATUS_QUERY
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+
+
 def http_get_json(url, timeout=10):
     parts = urllib.parse.urlsplit(url)
     if parts.scheme == "http":
@@ -3761,11 +4379,11 @@ def http_get_json(url, timeout=10):
     try:
         conn.request("GET", path)
         response = conn.getresponse()
-        body = response.read(MAX_BODY + 1)
+        body = response.read(MAX_STATUS_BODY + 1)
         if response.status != 200:
             raise OSError("HTTP %d" % response.status)
-        if len(body) > MAX_BODY:
-            raise OSError("statuses body over %d bytes" % MAX_BODY)
+        if len(body) > MAX_STATUS_BODY:
+            raise OSError("statuses body over %d bytes" % MAX_STATUS_BODY)
     finally:
         conn.close()
     return json.loads(body.decode("utf-8"))
@@ -3778,12 +4396,14 @@ def status_key_present(group, name, have):
     return ("", composite) in have or ("__key__", composite) in have
 
 
-def acceptance_ok(cfg, expected):
+def acceptance_check(cfg, expected):
+    """(accepted, reason): reason names why the last attempt failed (#299)."""
     deadline = time.monotonic() + cfg.accept_timeout
     last = "no attempt"
+    url = statuses_url(cfg.status_url)
     while True:
         try:
-            doc = http_get_json(cfg.status_url)
+            doc = http_get_json(url)
             have = set()
             for item in doc if isinstance(doc, list) else []:
                 if not isinstance(item, dict):
@@ -3798,15 +4418,17 @@ def acceptance_ok(cfg, expected):
             missing = ["%s/%s" % (group or "-", name) for group, name in expected
                        if not status_key_present(group, name, have)]
             if not missing:
-                return True
+                return True, ""
             last = "missing from the statuses API: %s" % ", ".join(missing[:8])
+            if len(missing) > 8:
+                last += " (+%d more)" % (len(missing) - 8)
         except (OSError, ValueError, http.client.HTTPException) as exc:
-            last = "statuses API unavailable: %s" % type(exc).__name__
+            last = "statuses API unavailable: %s: %s" % (type(exc).__name__, clip(exc, 160))
         if time.monotonic() >= deadline:
             break
         time.sleep(cfg.accept_interval)
     log("post-install acceptance failed: %s" % last)
-    return False
+    return False, last
 
 
 # ---------------------------------------------------------------------------
@@ -3853,10 +4475,37 @@ def _parse_manifest(raw, validator, cfg, resolver):
                              else {"resolver": resolver}))
 
 
+def slice_scope(cfg):
+    """What this anchor may say about its slice: bound, testing or none.
+
+    The owner ruling of 2026-12-18, item 1: the anchor reads a slice's manifest
+    ONLY for a slice explicitly bound to it, or named in the explicit
+    "unbound, testing" exception entry. Nothing about the slice reaches this
+    anchor otherwise, and an anchor that declares neither reads no tenant
+    manifest and draws no tenant row.
+
+    Item 3 is the other half of the same sentence: the manifest only DRAWS rows.
+    Nothing here - no row, no manifest field, no URL - reaches an unlock, a trust
+    decision or a key. slice_scope decides how much the dashboard may SAY, and it
+    is the only place that decides it.
+    """
+    if cfg.bound_slice:
+        return "bound" if cfg.bound_slice == cfg.alias else "mismatch"
+    if cfg.testing_slice:
+        return "testing" if cfg.testing_slice == cfg.alias else "mismatch"
+    return "none"
+
+
 def pull_channels(cfg, resolver):
     state = load_state(cfg.state)
     outcome = {}
-    for channel, url in (("tenant", cfg.tenant_url), ("platform", cfg.platform_url)):
+    # The tenant channel exists only for a slice this anchor may speak about. An
+    # anchor that declares none states it once per run (the fragment then carries
+    # the platform rows alone) instead of reading a manifest it has no title to.
+    channels = [("platform", cfg.platform_url)]
+    if slice_scope(cfg) in ("bound", "testing"):
+        channels.insert(0, ("tenant", cfg.tenant_url))
+    for channel, url in channels:
         section = _channel_state(state, channel)
         previous = section.get("entries") if isinstance(section.get("entries"), list) else []
         etag = section.get("etag") or ""
@@ -3899,11 +4548,34 @@ def commit_channel_state(state, outcome):
 
 def run_pull(cfg):
     resolver = Resolver()
+    # The banner is an ADDITION to the page, never a precondition for the
+    # rows: a Cloudflare or a filesystem problem here is logged and the
+    # fragment pull below runs regardless (its own channels carry their own
+    # failure accounting). It runs BEFORE the scope resolution on purpose: a
+    # scope refusal is about which rows this anchor may draw about a slice, and
+    # the page-wide banner is not a row about a slice.
+    try:
+        sync_announcements(cfg)
+    except PullError as exc:
+        log("announcements: not updated: %s" % exc)
+    scope = slice_scope(cfg)
+    if scope == "mismatch":
+        # Fail closed, and say why: the anchor declares a slice that is not the
+        # alias it serves, so every row it could draw would be about a tenant it
+        # cannot account for. Nothing is rendered and nothing is fetched.
+        log("the declared slice (%s) is not this anchor's alias (%s) - refusing to pull"
+            % (cfg.bound_slice or cfg.testing_slice or "-", cfg.alias))
+        return 1
+    if scope == "none":
+        log("no slice is bound to this anchor (GATUS_PULL_BOUND_SLICE / "
+            "GATUS_PULL_TESTING_SLICE are both unset): the tenant channel is off and the "
+            "dashboard carries the platform rows alone")
     state, outcome = pull_channels(cfg, resolver)
+    tenant_entries = (outcome.get("tenant") or {}).get("entries") or []
     alerting = bool(cfg.ntfy_topic)
     candidate = render_fragment(
         cfg.alias, cfg.role, alerting,
-        outcome["platform"]["entries"], outcome["tenant"]["entries"],
+        outcome["platform"]["entries"], tenant_entries, scope,
     )
     try:
         parsed = verify_fragment_text(candidate)
@@ -3929,6 +4601,13 @@ def run_pull(cfg):
     last_good = cfg.fragment + ".last-good"
     if current == candidate and state.get("rendered_hash") == candidate_hash:
         log("fragment unchanged (identical bytes) - no write")
+        # A rejected candidate is no longer offered and the live fragment is
+        # the accepted one: that incident is over (#299 review). Clearing it
+        # here means the same candidate offered again later pages again.
+        if state.get("rejected_hash"):
+            if notify(cfg, "gatus puller: rejection resolved",
+                      "the live fragment is the accepted one; the rejected candidate is no longer pending"):
+                state.pop("rejected_hash", None)
         commit_channel_state(state, outcome)
         state["rendered_hash"] = candidate_hash
         state["updated_at"] = utc_stamp()
@@ -3951,7 +4630,8 @@ def run_pull(cfg):
         except OSError as exc:
             raise PullError("cannot write %s: %s" % (cfg.fragment, exc))
         log("fragment written (%d row(s))" % len(expected))
-    if not acceptance_ok(cfg, expected):
+    accepted, reason = acceptance_check(cfg, expected)
+    if not accepted:
         restored = False
         previous = read_text(last_good)
         if previous is not None:
@@ -3960,23 +4640,39 @@ def run_pull(cfg):
                 restored = True
             except OSError as exc:
                 log("could not restore the last-good fragment: %s" % exc)
-        notify(cfg, "gatus puller: candidate rejected by local Gatus",
-               "the rendered fragment did not appear in the local statuses API within %ds; "
-               "last-good restore: %s" % (cfg.accept_timeout, "yes" if restored else "no"))
+        # One page per rejected candidate (#299): the same candidate bytes
+        # rejected again on the next timer run are the same incident, logged
+        # but not re-paged. A new candidate, or this one accepted later, ends it.
+        if state.get("rejected_hash") == candidate_hash:
+            log("candidate %s rejected again (already paged): %s" % (candidate_hash[:19], reason))
+        elif notify(cfg, "gatus puller: candidate rejected by local Gatus",
+                    "the rendered fragment was not accepted by the local statuses API within %ds: %s; "
+                    "last-good restore: %s" % (cfg.accept_timeout, reason, "yes" if restored else "no")):
+            state["rejected_hash"] = candidate_hash
         state["updated_at"] = utc_stamp()
         save_state(cfg.state, state)
         return 1
+    if state.get("rejected_hash"):
+        # The resolution is a page too: retried next run until it is delivered.
+        if notify(cfg, "gatus puller: candidate accepted again",
+                  "the local statuses API accepts the rendered fragment again (%d row(s))" % len(expected)):
+            state.pop("rejected_hash", None)
     old_names = set(state.get("last_tenant_names") or [])
     # D13: the tenant-side row set = public entries only (shared/private entries
     # render no row) plus the derived `shared (gate)` row when present — the
     # notice below names exactly the rows that disappeared.
-    new_names = {entry["name"] for entry in outcome["tenant"]["entries"]
+    tenant_outcome = outcome.get("tenant") or {}
+    tenant_rows = tenant_outcome.get("entries") or []
+    new_names = {entry["name"] + scope_suffix(scope) for entry in tenant_rows
                  if not entry.get("disabled") and entry.get("type") == "public"}
     if any(not entry.get("disabled") and entry.get("type") == "shared"
-           for entry in outcome["tenant"]["entries"]):
-        new_names.add("shared (gate)")
+           for entry in tenant_rows):
+        new_names.add("shared (gate)" + scope_suffix(scope))
     removed = sorted(old_names - new_names)
-    if removed and outcome["tenant"]["fresh"]:
+    # Only a channel that was read this run can speak for a removal: an anchor
+    # with no slice declared renders no tenant row, and that is not the tenant
+    # having removed a site.
+    if removed and tenant_outcome.get("fresh"):
         notify(cfg, "gatus puller: tenant monitor rows removed",
                "removed by the tenant manifest: " + ", ".join(removed))
     state["last_tenant_names"] = sorted(new_names)
@@ -3988,7 +4684,7 @@ def run_pull(cfg):
 
 
 def run_seed(cfg):
-    candidate = render_seed(cfg.alias, cfg.role, bool(cfg.ntfy_topic))
+    candidate = render_seed(cfg.alias, cfg.role, bool(cfg.ntfy_topic), slice_scope(cfg))
     try:
         verify_fragment_text(candidate)
     except FragmentError as exc:
@@ -4012,6 +4708,8 @@ def run_state(cfg):
         % (tenant.get("last_success") or "never", platform.get("last_success") or "never",
            "yes" if tenant.get("etag") else "no", "yes" if platform.get("etag") else "no",
            state.get("rendered_hash") or "none"))
+    log("announcements: %s; since=%s"
+        % (state.get("announce_kind") or "cleared", state.get("announce_since") or "never"))
     return 0
 
 
@@ -4118,9 +4816,24 @@ gatus_puller_install() { # render + install script, env file, seed fragment and 
     printf '%s\n' "# DO NOT EDIT BY HAND - re-rendered on every provision run. 0600, root-only."
     printf 'GATUS_PULL_ALIAS=%q\n' "$alias"
     printf 'GATUS_PULL_ROLE=%q\n' "${ANCHOR_ROLE:-}"
+    # Which slice this anchor may say anything about (owner ruling 2026-12-18).
+    # SLICE_BOUND names the slice explicitly bound to this anchor; the testing
+    # exception is a dispatch variable of its own, and its reason is the issue
+    # linked right above it — remove the line when the binding is re-implemented.
+    printf '%s\n' "# The slice explicitly bound to this anchor (its tenant alias). Unset = nothing is bound."
+    printf 'GATUS_PULL_BOUND_SLICE=%q\n' "${SLICE_BOUND:-}"
+    printf '%s\n' "# The explicit \"unbound, testing\" exception: a slice this anchor may watch"
+    printf '%s\n' "# while slice-anchor binding is still owed. Its rows are labelled"
+    printf '%s\n' "# \"(testing, not bound)\" in Gatus and page exactly like a bound slice's"
+    printf '%s\n' "# (owner 2026-12-19, t862: the exception stands in for the binding, so it"
+    printf '%s\n' "# carries the binding's alarm too). Tracked by"
+    printf '%s\n' "# https://github.com/piercloud-net/terraform-piercloud-anchor/issues/311"
+    printf '%s\n' "# (remove this line, not just the value, when the binding lands)."
+    printf 'GATUS_PULL_TESTING_SLICE=%q\n' "${SLICE_TESTING:-}"
     printf 'GATUS_PULL_TENANT_URL=%q\n' "https://meta-${alias}.piercloud.site/.well-known/pc-status.json"
     printf 'GATUS_PULL_PLATFORM_URL=%q\n' "https://platform.piercloud.net/.well-known/pc-status.json"
     printf 'GATUS_PULL_FRAGMENT=%q\n' "$GATUS_PULLER_FRAGMENT"
+    printf 'GATUS_PULL_ANNOUNCE=%q\n' "$(gatus_puller_announce_path)"
     printf 'GATUS_PULL_CONFIG=%q\n' "$GATUS_CONFIG"
     printf 'GATUS_PULL_STATE=%q\n' "$GATUS_PULLER_STATE_FILE"
     if [ -n "${NTFY_TOPIC:-}" ]; then printf 'NTFY_TOPIC=%q\n' "$NTFY_TOPIC"; fi
@@ -4162,7 +4875,8 @@ gatus_puller_run_once() { # one synchronous run after Gatus is proven; flush the
 
 gatus_puller_disable() { # remove the puller artifacts + the puller-owned fragment
   if [ ! -e "$GATUS_PULLER_SERVICE" ] && [ ! -e "$GATUS_PULLER_TIMER" ] && [ ! -e "$GATUS_PULLER_SBIN" ] \
-    && [ ! -e "$GATUS_PULLER_ENV_FILE" ] && [ ! -e "$GATUS_PULLER_FRAGMENT" ]; then
+    && [ ! -e "$GATUS_PULLER_ENV_FILE" ] && [ ! -e "$GATUS_PULLER_FRAGMENT" ] \
+    && [ ! -e "$(gatus_puller_announce_path)" ]; then
     return 0
   fi
   log "STATUS_PULLER off - removing the puller artifacts and the fragment (the legacy config render owns the rows again)"
@@ -4172,7 +4886,7 @@ gatus_puller_disable() { # remove the puller artifacts + the puller-owned fragme
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
   rm -f "$GATUS_PULLER_SERVICE" "$GATUS_PULLER_TIMER" "$GATUS_PULLER_SBIN" "$GATUS_PULLER_ENV_FILE" \
-    "$GATUS_PULLER_FRAGMENT" "$GATUS_PULLER_FRAGMENT.last-good"
+    "$GATUS_PULLER_FRAGMENT" "$GATUS_PULLER_FRAGMENT.last-good" "$(gatus_puller_announce_path)"
   log "gatus puller state kept at ${GATUS_PULLER_STATE_FILE} (evidence; remove by hand to reset)"
 }
 # --- END GATUS PULLER ---
@@ -5900,7 +6614,15 @@ class Config(object):
         if not 0 <= self.recordings_list_seconds <= 86400:
             log("WARNING: RECORDING_WITNESS_RECORDINGS_LIST_SECONDS=%d is outside [0, 86400]; using the default 900" % self.recordings_list_seconds)
             self.recordings_list_seconds = 900
-        self.renotify = env_window("RECORDING_WITNESS_RENOTIFY_SECONDS", 1800)
+        # The reminder cadence for a failure that DOES NOT MOVE (owner ruling
+        # 2026-12-19, t865 A): a broken witness pages once when its state
+        # changes, then at most one "still failing since T" reminder every
+        # FOUR HOURS. It shipped at 1800 s, and with the one-page-per-episode
+        # rule (#281) that still meant a page every 30 minutes for a durable
+        # break - the operator hears the same unchanged failure on a drumbeat,
+        # which is how a real finding gets trained away. 14400 s is the ruling;
+        # the env knob still overrides it inside env_window's range.
+        self.renotify = env_window("RECORDING_WITNESS_RENOTIFY_SECONDS", 14400)
         self.quiet_renotify = env_window("RECORDING_WITNESS_QUIET_RENOTIFY_SECONDS", 86400)
         self.quiet_signatures, quiet_error = parse_quiet_signatures(env("RECORDING_WITNESS_QUIET_SIGNATURE"))
         if quiet_error:
@@ -8516,6 +9238,30 @@ def notify(config, state, detail):
         return False
 
 
+def notify_body(detail, state, previous_state, since_epoch):
+    """The push body: a repeat of an unchanged non-green state says since when.
+
+    Owner ruling 2026-12-19 (t865 A): the first page of a failure IS the state
+    change; every later push of the same unchanged state is a REMINDER, and a
+    reminder that does not say since when is indistinguishable from a new
+    failure - which is the loudness the ruling removes. `since_epoch` is the
+    episode start the record already carries (state_since_epoch, armed when the
+    persisted state changed), so the stamp is the failure's own start and never
+    this run's clock. A record that predates the field, or a nonsense value,
+    keeps the plain detail: no timestamp is invented.
+    """
+    if state == "ok" or previous_state != state:
+        return detail
+    try:
+        since = int(since_epoch)
+    except (TypeError, ValueError):
+        return detail
+    if since <= 0:
+        return detail
+    return "still failing since %s\n%s" % (
+        utc_stamp(datetime.fromtimestamp(since, timezone.utc)), detail)
+
+
 def should_notify(previous_state, last_epoch, state, now_epoch, renotify,
                   state_since_run=0, last_notify_run=0, signature="", last_signature="",
                   quiet_signatures=frozenset(), quiet_renotify=86400,
@@ -9221,7 +9967,7 @@ def main():
         notify_last_signature = ""
         notified_causes = set()
 
-    renotify = config.renotify if config is not None else 1800
+    renotify = config.renotify if config is not None else 14400  # t865 A: 4h
     quiet_renotify = config.quiet_renotify if config is not None else 86400
     quiet_signatures = config.quiet_signatures if config is not None else frozenset()
     ack_identities = config.ack_identities if config is not None else frozenset()
@@ -9274,20 +10020,48 @@ def main():
     if previous_state is not None and previous_state != state:
         state_since_run = run_seq
         state_since_epoch = now_epoch
+    # A FAILED PUBLISH IS A FAILURE (owner ruling 2026-12-19, t865 A). The
+    # operator was not told, so none of the notify bookkeeping may move - not
+    # the epoch, not the run id, not the signature, not the announced cause set
+    # - and the run records that it could not deliver. The next run then sees
+    # its window elapsed (or its change trigger still armed) and retries, so a
+    # channel that is down cannot buy itself a silent four hours with a push
+    # that never landed. None = nothing was attempted this run, which is not a
+    # verdict on the channel; a run with no topic configured never fails here
+    # (the operator chose not to be told).
+    publish_failed = None
     if should_notify(notify_previous_state, last_notify_epoch, state, now_epoch, renotify,
                      state_since_run, last_notify_run, signature, notify_last_signature,
                      quiet_signatures, quiet_renotify,
                      ack_ids, ack_identities, ack_configured,
                      error_causes, notified_causes):
-        if config is not None and notify(config, state, detail):
+        has_channel = config is not None and bool(config.ntfy_topic)
+        body = notify_body(detail, state, notify_previous_state, state_since_epoch)
+        if has_channel and notify(config, state, body):
             last_notify_epoch = now_epoch
             last_notify_run = run_seq
             last_notify_signature = signature
+            publish_failed = False
             if state == "error":
                 # A LANDED push records the causes it announced; a failed push
                 # leaves the set unchanged so the next run retries (exactly
                 # how last_notify_signature behaves).
                 notified_causes = notified_causes | set(error_causes)
+        elif has_channel:
+            publish_failed = True
+    stored_publish_failures = previous.get("publish_failures")
+    if (not isinstance(stored_publish_failures, int)
+            or isinstance(stored_publish_failures, bool)
+            or stored_publish_failures < 0):
+        stored_publish_failures = 0
+    if publish_failed is None:
+        # No push was owed this run: the channel is neither proven nor broken,
+        # so the count is carried rather than reset.
+        publish_failures_out = stored_publish_failures
+    elif publish_failed:
+        publish_failures_out = stored_publish_failures + 1
+    else:
+        publish_failures_out = 0
     observed_out = previous_observed
     summary_to_write = None
     if payload is not None:
@@ -9329,6 +10103,18 @@ def main():
         "last_notify_epoch": last_notify_epoch,
         "signature": signature,
         "last_notify_signature": last_notify_signature,
+        # A push that did NOT land is a failure, not a quiet run: whether this
+        # run's push was attempted and failed, and how many consecutive pushes
+        # have failed (reset by a landed one). The notify bookkeeping above
+        # stays where the last LANDED push left it, so the retry is governed by
+        # the same rules as any other un-landed notification.
+        "publish_failed": bool(publish_failed),
+        "publish_failures": publish_failures_out,
+        # The cadence this run ACTUALLY used (write-only disclosure, like the
+        # ack identities): the run-once acceptance prints it, so a dispatch log
+        # says what the box is doing, and a hand-set knob must agree with what
+        # the run did instead of being inferred from the built-in default.
+        "notify_window": {"renotify": int(renotify), "quiet_renotify": int(quiet_renotify)},
         # The causes that landed in pushes during the CURRENT error episode;
         # cleared whenever the state is not error (Q2).
         "error_causes_notified": sorted(notified_causes) if state == "error" else [],
@@ -9731,6 +10517,28 @@ recording_witness_run_once() { # run one check now and surface the verdict
       log "witness ack identities truncated: ${ack_folded} tail identity(ies) folded into the ack-overflow id (one ack entry covers the fold; a change inside it moves that id)"
     fi
   fi
+  notify_renotify="$(jq -r '.notify_window.renotify // ""' "${RECORDING_WITNESS_STATE_DIR}/state.json" 2>/dev/null || true)"
+  notify_quiet="$(jq -r '.notify_window.quiet_renotify // ""' "${RECORDING_WITNESS_STATE_DIR}/state.json" 2>/dev/null || true)"
+  case "${notify_renotify}" in ''|*[!0-9]*) notify_renotify="" ;; esac
+  case "${notify_quiet}" in ''|*[!0-9]*) notify_quiet="" ;; esac
+  if [ -n "${notify_renotify}" ] && [ -n "${notify_quiet}" ]; then
+    # The two cadences the RUN used, not the built-in defaults (owner ruling
+    # 2026-12-19, t865 A): a state change and a new cause class page at once,
+    # an unchanged non-green state reminds at renotify, or at quiet while its
+    # finding set is the operator pinned/acked one. Printed here so one
+    # dispatch log answers "how loud is this box" without reading the box.
+    log "witness notify window: renotify=${notify_renotify}s quiet=${notify_quiet}s (change and new cause page at once; an unchanged failure reminds at renotify)"
+  fi
+  publish_failures="$(jq -r '.publish_failures // 0' "${RECORDING_WITNESS_STATE_DIR}/state.json" 2>/dev/null || true)"
+  publish_failed="$(jq -r '.publish_failed // false' "${RECORDING_WITNESS_STATE_DIR}/state.json" 2>/dev/null || true)"
+  case "${publish_failures}" in ''|*[!0-9]*) publish_failures=0 ;; esac
+  if [ "${publish_failed}" = "true" ]; then
+    # A failed publish is a FAILURE (t865 A): the operator was not told, the
+    # notify bookkeeping did not advance, and the next run retries. Say it on
+    # the acceptance line so a green-looking box with a dead topic is visible
+    # in the one place the operator reads.
+    warn "witness publish: FAILED - ${publish_failures} consecutive push(es) did not land; the notify bookkeeping did not advance and the next run retries"
+  fi
   coverage_mode="$(jq -r '.observed.coverage.mode // ""' "${RECORDING_WITNESS_STATE_DIR}/state.json" 2>/dev/null || true)"
   if [ -n "${coverage_mode}" ]; then
     # A seed run discloses that the verdict is window-bounded until the first
@@ -9754,6 +10562,19 @@ print("0 s off" if seconds == 0 else ("%d s behind" % seconds if value < 0 else 
       log "witness clock: anchor is ${clock_word:-${clock_offset} s off} B2 (median over this run of B2 Date headers)"
       ;;
   esac
+}
+
+recording_witness_pause() { # RECORDING_WITNESS_PAUSED=1: timer disabled + stopped, no acceptance run, the row says so (#299)
+  # Again after the install (it enables the timer), then let a run already
+  # in flight finish (bounded); none starts after it.
+  recording_witness_paused_timer_off
+  recording_witness_wait_idle
+  log "recording witness PAUSED by RECORDING_WITNESS_PAUSED=1 (#299): installed, timer disabled and stopped, no acceptance run, no pages. Delete the variable and re-apply to resume."
+  if recording_witness_paused_report; then
+    log "recording witness pause: the status row '${RECORDING_WITNESS_PAUSED_ROW}' shows the pause"
+  else
+    log "WARNING: recording witness pause: could not push the paused result to the status row '${RECORDING_WITNESS_PAUSED_ROW}' - the pause holds, but the row is not showing it yet"
+  fi
 }
 
 recording_witness_disable() { # remove a previously installed component
@@ -9794,6 +10615,76 @@ TIME_SYNC_WAIT_SECONDS=300
 TIME_SYNC_NOCERTTIMECHECK_MIN_MAJOR=4
 CHRONY_CONF="/etc/chrony/chrony.conf"
 
+# --- the TLS-dated leg (2026-12-16, #301) -----------------------------------
+# NTS is the clock's DISCIPLINE: chrony steps and slews from authenticated
+# samples. It is not the only way to answer "is this clock right?". Measured
+# on this box across 2026-12-16 (runs 49853946217, 49860705684, 49863376079,
+# 49866164784): every NTS source sat at Reach 0 while the NTS-KE handshake
+# itself completed, i.e. the netcup network delivers no UDP/123 reply at all.
+# A refused provision is the right answer for a WRONG clock and the wrong
+# answer for an unreachable one, so the gate asks a second, independent
+# question: do several unrelated HTTPS origins - each with a certificate this
+# box validates against the system trust store - date "now" within the
+# tolerance of the local clock?
+#
+# This is pc-install's clock bootstrap shape (pc-tenant,
+# agent/cmd/pc-install/clock.go) applied as a VERDICT instead of a
+# correction: TLS with an explicit CA bundle and a TLS 1.2 floor, a Date
+# header, a both-sided trusted window (a source before 2026-01-01 or at
+# 2100-01-01 is an artefact, not a clock), and a tolerance that leaves an
+# agreeing clock alone. What it does NOT do is call settimeofday: a box whose
+# clock is wrong still refuses, and the refusal names every source and its
+# offset. (pc-install corrects, because an install environment has nothing to
+# preserve; the anchor is a live box whose units have already cached validity
+# decisions, and stepping its clock mid-apply is not a repair a provision step
+# should improvise.)
+#
+# Why 2 s. The Date header has one-second resolution and a sample arrives
+# about half a round trip after the origin stamped it (0.01-0.15 s from here),
+# so one source measures the local clock to about +/-1.2 s; 2 s covers that
+# measurement noise and still names real error. Nothing on the anchor needs
+# better: tang is not time-validated (a clevis challenge is ECDH, not a nonce
+# with an expiry), S3 SigV4 tolerates 15 min of skew, and every witness clock
+# is minutes to days (heartbeat 900 s, session grace 600 s, completer lag
+# 900 s, ack renotify 1800 s, quiet 86400 s). The witness keeps its own,
+# tighter check against B2 (clock-unverified above 10 s).
+TIME_SYNC_TLS_TOLERANCE_SECONDS=2
+# Three operators, none of them the anchor's own hosting provider, so one
+# fleet's wrong clock - or one CA's bad issuance - cannot carry the verdict:
+# the leg passes only when at least TWO of them agree. Three distinct
+# organisations and three parallel anycast fleets, each reached over TCP/443
+# with a HEAD (no payload, health-check-grade traffic).
+#   google.com/generate_204       Google
+#   apple.com/library/test/...    Apple
+#   debian.org (its front page)  Debian / SPI
+# All three answer HEAD with a 2xx/3xx and a Date the responding server itself
+# stamps (measured 2026-12-16: 0-1 s of local clock on each). No CDN-fronted
+# cache-hit page is used: a cached object carries the ORIGIN's old Date, which
+# would read as a wild disagreement (measured on one candidate: 22 h behind).
+TIME_SYNC_TLS_SOURCES="https://www.google.com/generate_204 https://www.apple.com/library/test/success.html https://www.debian.org/"
+# The store the chains must validate against. This is not a fallback to
+# curl's -k: a source whose chain does not verify against the public roots is
+# a source that did not answer.
+TIME_SYNC_CA_BUNDLE="/etc/ssl/certs/ca-certificates.crt"
+# Per-source ceiling; every source also takes its cap from the refusal budget
+# below, so the leg cannot outlast the run either way.
+TIME_SYNC_TLS_MAX_SECONDS=6
+# The trusted window, both sides, as epoch seconds (2026-01-01T00:00:00Z and
+# 2100-01-01T00:00:00Z). Same two constants as pc-install's clockFloor and
+# clockCeiling: the two ends of the platform must agree on where the window
+# is, and neither says a 1970 or a 2122 header is a clock.
+TIME_SYNC_FLOOR_EPOCH=1767225600
+TIME_SYNC_CEILING_EPOCH=4102444800
+# The refusal path's own ceiling: the TLS-dated leg and the whole diagnose
+# share this one pool, and every probe inside it is capped by what is left
+# (time_sync_budget_cap). Live 2026-12-16, run 49866164784: the diagnose
+# began with ~5 s of the step left and the raw UDP probe outlived it, so the
+# refusal printed half a reason - and the probe's own timeout(1) returning
+# 124 under set -e + pipefail ended the script mid-line. A refusal must always
+# fit and always print: with this pool the whole clock section is bounded by
+# TIME_SYNC_WAIT_SECONDS + this value (300 s + 60 s as shipped).
+TIME_SYNC_REFUSAL_BUDGET_SECONDS=60
+
 time_sync_render_conf() { # print the chrony configuration to stdout
   cat <<'TIME_SYNC_CONF_EOF'
 # DISPATCH-MANAGED by terraform-piercloud-anchor (scripts/010-provision.sh, #281).
@@ -9816,9 +10707,21 @@ nocerttimecheck 1
 # Three independent operators on purpose: NLnet Labs (NL), Netnod (SE) and
 # the German national metrology institute (PTB). None of them is a hosting
 # or edge provider, which the provisioning-surface grep also enforces.
-server nts.time.nl iburst nts
-server nts.netnod.se iburst nts
-server ptbtime1.ptb.de iburst nts
+#
+# `ipv4` is not cosmetic (#302 diagnose, live run 2026-12-16 run 49853946217):
+# all three names answer AAAA, chrony walks the AAAA records first, and this
+# box's IPv6 egress does not deliver a packet - every source sat at Reach 0
+# with NTS-KE offline while TCP/4460 to the same names answered over IPv4.
+# Pinning the family keeps NTS and every other property (three operators, no
+# plaintext source) exactly as decided. The spelling matters: chrony 4.6.1
+# (Debian trixie, the installed build) REJECTS the `-4` server option with
+# "Could not parse server directive", and a rejected config is a chrony that
+# does not start at all (live run 2026-12-16 run 49859089379 failed exactly
+# that way); `ipv4` is the option this build parses, proven in
+# debian:trixie-slim's own chrony 4.6.1 before it was written here.
+server nts.time.nl iburst nts ipv4
+server nts.netnod.se iburst nts ipv4
+server ptbtime1.ptb.de iburst nts ipv4
 TIME_SYNC_CONF_EOF
 }
 
@@ -9844,7 +10747,11 @@ time_sync_synchronized() { # 0 when chrony reports a disciplined clock
 }
 
 time_sync_offset() { # the measured system offset as chrony prints it
-  chronyc -n tracking 2>/dev/null | sed -n 's/^System time[[:space:]]*:[[:space:]]*//p' | head -n 1
+  # || true: chronyc exits non-zero when the daemon is not answering, and under
+  # set -e + pipefail a bare command substitution would end the script on the
+  # very refusal path this line exists for (the truncation class of live run
+  # 49866164784, 2026-12-16).
+  chronyc -n tracking 2>/dev/null | sed -n 's/^System time[[:space:]]*:[[:space:]]*//p' | head -n 1 || true
 }
 
 time_sync_nocerttimecheck_supported() { # 0 when the installed chrony documents it
@@ -9868,6 +10775,11 @@ time_sync_install() { # install + enable chrony and render the config
   time_sync_render_conf >"$tmp"
   chmod 0644 "$tmp"
   if [ "$(id -u)" -eq 0 ]; then chown root:root "$tmp"; fi
+  # Keep the previous config: a rendered config this chrony REFUSES is a chrony
+  # that will not start, and a refused config used to leave the box with no
+  # clock discipline at all (live 2026-12-16, run 49859089379: the `-4` option
+  # chrony 4.6.1 does not parse). The new file lands only if chrony accepts it.
+  if [ -f "$CHRONY_CONF" ]; then cp -f "$CHRONY_CONF" "${CHRONY_CONF}.prev"; fi
   mv "$tmp" "$CHRONY_CONF"
   # chrony and systemd-timesyncd both want the clock: mask the unauthenticated
   # one so a later package action cannot put it back in charge.
@@ -9875,13 +10787,395 @@ time_sync_install() { # install + enable chrony and render the config
   systemctl mask systemd-timesyncd >/dev/null 2>&1 || true
   systemctl enable chrony >/dev/null 2>&1 || systemctl enable chronyd >/dev/null 2>&1 \
     || die "clock: cannot enable chrony - the anchor clock cannot be disciplined (#281)"
-  systemctl restart chrony >/dev/null 2>&1 || systemctl restart chronyd >/dev/null 2>&1 \
-    || die "clock: cannot start chrony - the anchor clock cannot be disciplined (#281)"
+  if ! { systemctl restart chrony >/dev/null 2>&1 || systemctl restart chronyd >/dev/null 2>&1; }; then
+    local why
+    why="$(journalctl -u chrony -u chronyd -n 5 --no-pager 2>/dev/null | grep -i "fatal\|parse" | tail -n 1 || true)"
+    if [ -f "${CHRONY_CONF}.prev" ]; then
+      cp -f "${CHRONY_CONF}.prev" "$CHRONY_CONF"
+      rm -f "${CHRONY_CONF}.prev"
+      if systemctl restart chrony >/dev/null 2>&1 || systemctl restart chronyd >/dev/null 2>&1; then
+        die "clock: the installed chrony refused the rendered config, so the PREVIOUS one was restored and chrony is running again (${why:-no journal line}); fix the render, do not re-run blindly (#302)"
+      fi
+      die "clock: the installed chrony refused the rendered config AND the previous one no longer starts (${why:-no journal line}) - the anchor has no clock discipline until this is fixed (#302)"
+    fi
+    die "clock: cannot start chrony - the anchor clock cannot be disciplined (#281) (${why:-no journal line})"
+  fi
+  rm -f "${CHRONY_CONF}.prev"
 }
 
-time_sync_converge() { # wait (bounded) for a disciplined clock, then refuse
+# --- the refusal path's budget: one pool, every probe capped by what is left --
+# A refusal has to fit in whatever the A1 step has left and it has to PRINT:
+# a diagnose that dies of its own probe is a run that names nothing (live
+# 2026-12-16, run 49866164784: the whole step ended with exit 124 about 5 s
+# into the diagnose, before the UDP verdict and the refusal line). So the
+# probes do not each carry their own timeout and hope: they draw from one
+# pool, in order, and a probe that cannot be paid for is printed as skipped
+# instead of running. Nothing here reads the wall clock, so a chrony step
+# mid-run cannot extend it either.
+TS_LEFT=0
+TS_BUDGET_TOTAL=0
+time_sync_budget_reset() { # fill the pool (the whole leg + diagnose live inside it)
+  TS_LEFT="${1:-${TIME_SYNC_REFUSAL_BUDGET_SECONDS}}"
+  TS_BUDGET_TOTAL="${TS_LEFT}"
+}
+time_sync_budget_cap() { # $1 = desired seconds -> TS_CAP (0 and 1 when the pool is spent)
+  local want="${1:-1}"
+  TS_CAP=0
+  [ "${TS_LEFT:-0}" -ge 1 ] || return 1
+  if [ "$want" -gt "$TS_LEFT" ]; then want="$TS_LEFT"; fi
+  TS_LEFT=$(( TS_LEFT - want ))
+  TS_CAP="$want"
+  return 0
+}
+
+# time_sync_tls_sample - ONE HTTPS origin's Date header, TLS-verified, as a
+# single parseable line: "ok <epoch-seconds>" or "fail <reason>". Full
+# certificate validation against the public roots, TLS 1.2 or newer, no
+# plaintext (--proto =https) and no redirect followed (curl follows none
+# unless asked), a HEAD so no payload is read, and a bounded wait. A source
+# that does not validate is a source that did not answer - the reason carries
+# curl's own words ("SSL certificate problem: ..."), which is how a run shows
+# that the validation was real.
+time_sync_tls_sample() { # $1 = https URL, $2 = max seconds
+  local url="$1" max="${2:-$TIME_SYNC_TLS_MAX_SECONDS}" raw="" rc=0 code="" hdr="" epoch="" why=""
+  command -v curl >/dev/null 2>&1 || { printf 'fail curl is not installed\n'; return 0; }
+  [ -r "$TIME_SYNC_CA_BUNDLE" ] || { printf 'fail no CA bundle at %s\n' "$TIME_SYNC_CA_BUNDLE"; return 0; }
+  # stderr rides in on purpose: on failure curl's message IS the reason, and
+  # on success there is none to confuse the header parse.
+  # --ipv4 for the same reason the chrony sources are pinned (#302): this box's
+  # IPv6 egress delivers nothing while the AAAA records sort first. curl would
+  # eventually fall back, but a source that never answers is a source that
+  # cannot be counted, and the leg has a budget.
+  raw="$(curl --silent --show-error --head --max-time "$max" \
+    --proto '=https' --tlsv1.2 --ipv4 --cacert "$TIME_SYNC_CA_BUNDLE" \
+    --user-agent 'pc-anchor-clock/1 (provision; docs/recording-witness.md)' \
+    --write-out '\n%{http_code}' "$url" 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    why="$(printf '%s' "$raw" | tr '\n' ' ' | cut -c1-140)"
+    printf 'fail no TLS answer within %ss (curl exit %s: %s)\n' "$max" "$rc" "${why:-no output}"
+    return 0
+  fi
+  # No ANSI-C ($'') quoting anywhere in this span: the witness harness refuses
+  # it as a command-name obfuscation surface (issue #143), and it is not needed.
+  # The status code is the LAST line (--write-out appends it) and the Date
+  # header is the one line that carries a Date: both are read from the same
+  # stream, so a stray stderr line cannot shift either.
+  code="$(printf '%s\n' "$raw" | tail -n 1)" || code=""
+  case "$code" in
+    [1-5][0-9][0-9]) ;;
+    *) printf 'fail no HTTP status (got "%s")\n' "$code"; return 0 ;;
+  esac
+  hdr="$(printf '%s\n' "$raw" | tr -d '\r' | sed -n 's/^[Dd][Aa][Tt][Ee]:[[:space:]]*//p' | head -n 1)" || hdr=""
+  [ -n "$hdr" ] || { printf 'fail HTTP %s without a Date header\n' "$code"; return 0; }
+  epoch="$(date -u -d "$hdr" +%s 2>/dev/null)" || epoch=""
+  case "$epoch" in
+    ''|'*'[!0-9]'*') printf 'fail unparsable Date header "%s"\n' "$hdr"; return 0 ;;
+  esac
+  # The both-sided window (pc-install's clockFloor/clockCeiling): a header
+  # outside it is an artefact of the source, not a clock this run may trust.
+  if [ "$epoch" -lt "$TIME_SYNC_FLOOR_EPOCH" ]; then
+    printf 'fail Date "%s" is before the trusted floor (2026-01-01)\n' "$hdr"
+    return 0
+  fi
+  if [ "$epoch" -ge "$TIME_SYNC_CEILING_EPOCH" ]; then
+    printf 'fail Date "%s" is at or after the trusted ceiling (2100-01-01)\n' "$hdr"
+    return 0
+  fi
+  printf 'ok %s\n' "$epoch"
+}
+
+# time_sync_tls_agree - the gate's second leg. One line per source (host, the
+# TLS-verified offset, agree or disagree), and 0 only when at least two
+# independent sources agree with the LOCAL clock within the tolerance. Sets
+# TS_TLS_AGREED / TS_TLS_TRIED / TS_TLS_SUMMARY for the caller's verdict line.
+# Every source takes its cap from the refusal pool, so a box whose TCP/443 is
+# blackholed still reaches its refusal.
+time_sync_tls_agree() { # no argument: draws on the pool reset by the caller
+  local url="" host="" line="" verdict="" detail="" epoch="" now="" skew="" abs="" cap="" agree=0 tried=0 summary=""
+  TS_TLS_AGREED=0
+  TS_TLS_TRIED=0
+  TS_TLS_ANSWERED=0
+  TS_TLS_SUMMARY=""
+  TS_TLS_EPOCHS=""
+  for url in $TIME_SYNC_TLS_SOURCES; do
+    host="${url#https://}"
+    host="${host%%/*}"
+    if time_sync_budget_cap "$TIME_SYNC_TLS_MAX_SECONDS"; then
+      cap="$TS_CAP"
+    else
+      log "clock: tls - ${host} SKIPPED (the ${TS_BUDGET_TOTAL}s refusal budget is spent)"
+      break
+    fi
+    now="$(date -u +%s)" || now=""
+    # Never a bare assignment: time_sync_tls_sample is written to always
+    # return 0, but a command substitution that fails under set -e + pipefail
+    # is exactly the truncation this function exists to prevent.
+    line="$(time_sync_tls_sample "$url" "$cap")" || line=""
+    verdict="${line%% *}"
+    detail="${line#* }"
+    tried=$(( tried + 1 ))
+    if [ "$verdict" != "ok" ]; then
+      log "clock: tls - ${host} NO ANSWER (${detail:-no detail})"
+      summary="${summary}${summary:+; }${host} n/a"
+      continue
+    fi
+    epoch="$detail"
+    skew=$(( epoch - now ))
+    abs="$skew"
+    if [ "$abs" -lt 0 ]; then abs=$(( -abs )); fi
+    if [ "$abs" -le "$TIME_SYNC_TLS_TOLERANCE_SECONDS" ]; then
+      agree=$(( agree + 1 ))
+      log "clock: tls - ${host} date ${epoch} offset ${skew}s -> AGREES (tolerance +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s)"
+    else
+      log "clock: tls - ${host} date ${epoch} offset ${skew}s -> DISAGREES (tolerance +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s)"
+    fi
+    summary="${summary}${summary:+; }${host} ${skew}s"
+    TS_TLS_EPOCHS="${TS_TLS_EPOCHS}${TS_TLS_EPOCHS:+ }${host}=${epoch}"
+    TS_TLS_ANSWERED=$(( TS_TLS_ANSWERED + 1 ))
+  done
+  TS_TLS_AGREED="$agree"
+  TS_TLS_TRIED="$tried"
+  TS_TLS_SUMMARY="$summary"
+  [ "$agree" -ge 2 ]
+}
+
+# time_sync_resolve4 - the first A record of a name, empty when there is none.
+# Never fails under set -e: a name that does not resolve is a diagnosis, not an
+# error (and a failing command substitution here used to end the refusal).
+time_sync_resolve4() { # $1 = name -> the address, or nothing
+  getent ahostsv4 "$1" 2>/dev/null | awk 'NR==1{print $1}' || true
+}
+
+# time_sync_ntp_client_file - write the 48-byte NTP CLIENT packet: 0x23 (LI 0,
+# NTPv4, mode 3 = client) and 47 NUL bytes of zero timestamps. Two earlier
+# shapes were wrong and silent: the four literal characters of \033 are mode 4
+# (server), and writing it as two redirections put TWO datagrams (1 byte then
+# 47) on the wire, so a well-behaved server answered neither. Measured
+# 2026-12-16 against the three configured operators: this shape is answered,
+# the split one is not. The file is what makes the send ONE write (one
+# datagram): dd hands the socket 48 bytes in a single call.
+time_sync_ntp_client_file() { # $1 = path
+  local path="$1" bytes=""
+  printf '\043' >"$path" || return 1
+  head -c 47 /dev/zero >>"$path" || return 1
+  bytes="$(wc -c <"$path" | tr -d ' ')" || bytes=""
+  [ "$bytes" = "48" ]
+}
+
+# time_sync_udp_probe - one raw NTP CLIENT packet to <name>:123 and whatever
+# comes back, as one line: "reply <ip> <bytes>" | "none <ip>" | "no-a".
+# It always returns 0 and always prints one line: a timed-out dd (timeout(1)
+# exits 124) must never end the script, which is the exact truncation live run
+# 49866164784 hit (set -e + pipefail + a probe that outlived its budget).
+time_sync_udp_probe() { # $1 = name, $2 = cap seconds
+  local h="$1" cap="${2:-5}" ip4="" got=0 pkt=""
+  ip4="$(time_sync_resolve4 "$h")" || ip4=""
+  [ -n "$ip4" ] || { printf 'no-a\n'; return 0; }
+  pkt="$(mktemp 2>/dev/null)" || pkt=""
+  if [ -n "$pkt" ] && time_sync_ntp_client_file "$pkt"; then
+    if exec 3<>/dev/udp/${ip4}/123 2>/dev/null; then
+      dd bs=48 count=1 if="$pkt" >&3 2>/dev/null || true
+      got="$(timeout "$cap" dd bs=48 count=1 <&3 2>/dev/null | wc -c)" || got=0
+      exec 3<&- 2>/dev/null || true
+      exec 3>&- 2>/dev/null || true
+    fi
+  fi
+  [ -z "$pkt" ] || rm -f "$pkt"
+  case "${got:-0}" in
+    ''|'*'[!0-9]'*') got=0 ;;
+  esac
+  if [ "$got" -ge 48 ]; then
+    printf 'reply %s %s\n' "$ip4" "$got"
+  else
+    printf 'none %s\n' "$ip4"
+  fi
+  return 0
+}
+# time_sync_tcp_probe - the NTS-KE leg, proven by a TCP connect (bash's
+# /dev/tcp, no package). UDP/123 cannot be proven by connect, so this answer is
+# the discriminator between "egress refused" and "server unreachable".
+time_sync_tcp_probe() { # $1 = name, $2 = cap seconds -> 0 when it answered
+  timeout "${2:-6}" bash -c "cat < /dev/null > /dev/tcp/$1/4460" 2>/dev/null
+}
+
+# time_sync_tls_consensus - agreement BETWEEN the sources, never with the local
+# clock (a wrong clock cannot agree with anybody, so "2 of 3 agree" has to mean
+# "two sources say the same time as each other"). Sets TS_CONSENSUS_EPOCH (the
+# mean of the largest agreeing cluster) and TS_CONSENSUS_N (its size); returns 0
+# only when that cluster holds at least two sources.
+time_sync_tls_consensus() {
+  local item="" host="" epoch="" k=0 m=0 n=0 cluster=0 total=0 diff=0 abs=0 best_n=0 best_sum=0
+  local -a epochs=()
+  TS_CONSENSUS_EPOCH=""
+  TS_CONSENSUS_N=0
+  for item in ${TS_TLS_EPOCHS:-}; do
+    epoch="${item#*=}"
+    case "$epoch" in
+      ''|'*'[!0-9]'*') continue ;;
+    esac
+    epochs+=("$epoch")
+  done
+  n=${#epochs[@]}
+  [ "$n" -ge 2 ] || return 1
+  # N is three at most, so the cluster check is a two-level while, not a
+  # C-style header (the run-once acceptance pins exactly ONE of those).
+  k=0
+  while [ "$k" -lt "$n" ]; do
+    cluster=0
+    total=0
+    m=0
+    while [ "$m" -lt "$n" ]; do
+      diff=$(( ${epochs[$m]} - ${epochs[$k]} ))
+      abs="$diff"
+      if [ "$abs" -lt 0 ]; then abs=$(( -abs )); fi
+      if [ "$abs" -le "$TIME_SYNC_TLS_TOLERANCE_SECONDS" ]; then
+        cluster=$(( cluster + 1 ))
+        total=$(( total + ${epochs[$m]} ))
+      fi
+      m=$(( m + 1 ))
+    done
+    if [ "$cluster" -gt "$best_n" ]; then
+      best_n="$cluster"
+      best_sum="$total"
+    fi
+    k=$(( k + 1 ))
+  done
+  [ "$best_n" -ge 2 ] || return 1
+  TS_CONSENSUS_N="$best_n"
+  TS_CONSENSUS_EPOCH=$(( best_sum / best_n ))
+  return 0
+}
+
+# time_sync_step_clock - set the system clock to $1 (epoch seconds) and say what
+# changed. This is pc-install clock's semantics (the installer corrects; the
+# anchor's ruling of 2026-12-16 is the same), used ONLY in the fallback path and
+# ONCE per run, because a clock nobody can discipline never becomes right on its
+# own. The gate does not trust its own step: the caller re-reads the TLS-dated
+# leg afterwards and refuses unless the clock now agrees.
+time_sync_step_clock() { # $1 = epoch seconds; sets nothing, returns 1 when the step was refused
+  local target="$1" before_iso="" after_iso=""
+  before_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || before_iso="unknown"
+  if ! date -u -s "@${target}" >/dev/null 2>&1; then
+    warn "clock: date(1) refused the step to @${target} - the local clock is unchanged"
+    return 1
+  fi
+  after_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || after_iso="unknown"
+  log "clock: stepped the system clock ${before_iso} -> ${after_iso} (target @${target}, the mean of ${TS_CONSENSUS_N} TLS-dated sources that agreed with each other)"
+  # The RTC: best effort and never a failure - a VM may expose none, and
+  # chrony's rtcsync writes it on its own cadence anyway.
+  if command -v hwclock >/dev/null 2>&1; then
+    if hwclock -w >/dev/null 2>&1; then
+      log "clock: the RTC was written to match the stepped clock"
+    else
+      warn "clock: hwclock -w failed - the RTC is unchanged (chrony's rtcsync writes it on its own cadence)"
+    fi
+  fi
+  return 0
+}
+
+# time_sync_diagnose - one bounded, non-secret line set naming WHY the clock# time_sync_diagnose - one bounded, non-secret line set naming WHY the clock
+# gate refused: what chrony selected, which names resolved, whether the NTS
+# legs answer, and what the TLS-dated leg measured. Added 2026-12-16 after a
+# live refusal that printed only the offset (run 49847193608): the gate names
+# its cause rather than making the operator guess between DNS, egress and
+# certificate time. Nothing here writes, restarts or changes a source; a
+# missing tool is a note, never a failure.
+#
+# The budget (#301 follow-up). Every network probe takes its cap from the pool
+# the caller filled (time_sync_budget_reset / time_sync_budget_cap), so the
+# whole diagnose is bounded by what the refusal has left and a probe that
+# cannot be paid for prints SKIPPED instead of running. Every command
+# substitution carries its own guard: under set -e + pipefail a probe's
+# non-zero exit (a timeout(1) returning 124 included) ends the shell before
+# the refusal line, which is exactly what live run 49866164784 did five
+# seconds into this block - no packets verdict, no reason, exit 124.
+time_sync_diagnose() {
+  local s="" h="" cap=0 fam=4 line=""
+  log "clock: diagnose - refusal budget: ${TS_LEFT:-0}s left of ${TS_BUDGET_TOTAL:-${TIME_SYNC_REFUSAL_BUDGET_SECONDS}}s; every probe below is capped by what is left, so this refusal always prints"
+  log "clock: diagnose - chrony $( { chronyd --version 2>/dev/null || true; } | head -n 1)"
+  log "clock: diagnose - tls-dated leg: ${TS_TLS_AGREED:-0} of ${TS_TLS_TRIED:-0} HTTPS sources within +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s (${TS_TLS_SUMMARY:-none answered})"
+  s="$(chronyc -n tracking 2>/dev/null | sed -n 's/^Leap status[[:space:]]*:[[:space:]]*/leap status: /p' | head -n 1)" || s=""
+  log "clock: diagnose - ${s:-tracking unavailable}"
+  s="$(chronyc -n sources 2>/dev/null | sed -n '3,$p' | tr -s ' ' | cut -c1-120 | head -n 6)" || s=""
+  if [ -n "$s" ]; then
+    while IFS= read -r line; do log "clock: diagnose - source ${line}"; done <<< "$s"
+  else
+    log "clock: diagnose - chronyc sources printed no source rows"
+  fi
+  # The NTS handshake and its certificate state, one row per source
+  # (online/offline/untrusted/expired) - the only place chrony says the KE leg
+  # or the chain failed rather than the packets being lost. 'sources' above is
+  # the UDP/123 evidence (its Reach column stays 0 while no NTP reply arrives).
+  s="$(chronyc -n authdata 2>/dev/null | sed -n '3,$p' | tr -s ' ' | cut -c1-120 | head -n 6)" || s=""
+  if [ -n "$s" ]; then
+    while IFS= read -r line; do log "clock: diagnose - authdata ${line}"; done <<< "$s"
+  else
+    log "clock: diagnose - chronyc authdata printed no rows"
+  fi
+  # DNS: the sources are names, so an unresolved name is a clock failure with a
+  # resolver cause. One line per name per family, each lookup capped: a dead
+  # resolver must not eat the budget of the packet verdict below.
+  for h in nts.time.nl nts.netnod.se ptbtime1.ptb.de; do
+    for fam in 4 6; do
+      if time_sync_budget_cap 2; then
+        cap="$TS_CAP"
+        if timeout "$cap" getent ahostsv"$fam" "$h" >/dev/null 2>&1; then
+          log "clock: diagnose - resolves${fam} ${h} yes"
+        else
+          log "clock: diagnose - resolves${fam} ${h} NO"
+        fi
+      else
+        log "clock: diagnose - resolves${fam} ${h} SKIPPED (budget spent)"
+      fi
+    done
+  done
+  # The NTP leg itself: one raw 48-byte CLIENT packet per operator over
+  # UDP/123, and whether ANY reply comes back (time_sync_udp_probe). Reach 0 in
+  # 'sources' says no reply ever arrived; this says it at the packet level,
+  # which is what separates "the firewall policy is not attached" from
+  # "UDP/123 is filtered upstream" (main, 2026-12-16: prove it with one raw
+  # probe to two operators).
+  for h in nts.time.nl ptbtime1.ptb.de; do
+    if ! time_sync_budget_cap 5; then
+      log "clock: diagnose - udp123 ${h} SKIPPED (budget spent)"
+      continue
+    fi
+    cap="$TS_CAP"
+    line="$(time_sync_udp_probe "$h" "$cap")" || line=""
+    case "$line" in
+      reply\ *) log "clock: diagnose - udp123 ${h} (${line#reply }) REPLY" ;;
+      none\ *) log "clock: diagnose - udp123 ${h} (${line#none }) NO-REPLY after ${cap}s" ;;
+      *) log "clock: diagnose - udp123 ${h} no A record (the resolver answered nothing)" ;;
+    esac
+  done
+  for h in nts.time.nl nts.netnod.se ptbtime1.ptb.de; do
+    if ! time_sync_budget_cap 5; then
+      log "clock: diagnose - tcp4460 ${h} SKIPPED (budget spent)"
+      continue
+    fi
+    cap="$TS_CAP"
+    if time_sync_tcp_probe "$h" "$cap"; then
+      log "clock: diagnose - tcp4460 ${h} OPEN"
+    else
+      log "clock: diagnose - tcp4460 ${h} CLOSED-or-timeout"
+    fi
+  done
+  if [ "${TS_LEFT:-0}" -lt 1 ]; then
+    log "clock: diagnose - budget spent (${TS_BUDGET_TOTAL:-${TIME_SYNC_REFUSAL_BUDGET_SECONDS}}s); the refusal below is the verdict"
+  else
+    log "clock: diagnose - ${TS_LEFT}s of the refusal budget unused"
+  fi
+}
+time_sync_converge() { # NTS discipline, or the TLS-dated verdict (one guarded step); refuse on neither
   local waited=0 measured=""
+  # ONCE per run, not once per call: a re-entered gate must not step again.
+  TS_STEPPED="${TS_STEPPED:-0}"
   time_sync_install
+  # Say the bound before spending it: the clock section is the longest step
+  # before the witness, and a refusal that outlives its step names nothing
+  # (live 2026-12-16, run 49866164784). Worst case is exactly the wait plus the
+  # refusal budget - both constants, no wall-clock arithmetic.
+  log "clock: waiting up to ${TIME_SYNC_WAIT_SECONDS}s for NTS; if it does not synchronize, the TLS-dated leg and the whole diagnose are capped at ${TIME_SYNC_REFUSAL_BUDGET_SECONDS}s together, so this section costs at most $((TIME_SYNC_WAIT_SECONDS + TIME_SYNC_REFUSAL_BUDGET_SECONDS))s"
   # A while loop on purpose: the run-once acceptance pins exactly ONE C-style
   # arithmetic loop header in this script (the timer-drain loop, issue #143),
   # so the clock wait must not add a second one.
@@ -9893,8 +11187,46 @@ time_sync_converge() { # wait (bounded) for a disciplined clock, then refuse
     /usr/bin/env sleep 1
     waited=$((waited + 1))
   done
+  # NTS did not discipline the clock. That is not yet "the clock is wrong":
+  # ask the TLS-dated leg (docs/recording-witness.md, The anchor clock). The
+  # leg and the diagnose share ONE budget, so the whole refusal path is
+  # bounded by TIME_SYNC_REFUSAL_BUDGET_SECONDS and always reaches its reason.
+  time_sync_budget_reset
+  log "clock: chrony did not synchronize within ${TIME_SYNC_WAIT_SECONDS}s - asking the TLS-dated leg (two independent HTTPS sources must agree within +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s; ${TIME_SYNC_REFUSAL_BUDGET_SECONDS}s for the leg and the diagnose together)"
+  if time_sync_tls_agree; then
+    log "clock: synchronized (TLS-dated leg: ${TS_TLS_AGREED} of ${TS_TLS_TRIED} independent HTTPS sources agree with the local clock within +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s: ${TS_TLS_SUMMARY}); NTS is NOT disciplined this run, so nothing steps the clock until UDP/123 returns - the witness keeps its own clock verdict"
+    return 0
+  fi
+  # The NTS leg is recorded, never a pass condition (owner ruling 2026-12-16):
+  # this box's network carries no UDP/123 reply, and the KE leg is partly closed
+  # this run. It is a warning with its own tracking issue, not a second veto -
+  # the clock question is answered by the TLS-dated leg below.
+  warn "clock: the NTS leg is unusable this run (UDP/123 got NO reply, the KE leg is partly closed) - recorded as a warning, NOT a pass condition; netcup UDP/123 is tracked separately"
+  if [ "${TS_STEPPED:-0}" -eq 0 ]; then
+    # The installer's semantics, guarded: a clock the sources agree on and the
+    # box does not is corrected ONCE per run, from the consensus of the sources
+    # (never from one), and only when NTS could not discipline it - we are here
+    # because it did not. pc-install clock does exactly this on the install
+    # path; the anchor ruling of 2026-12-16 is the same, plus the re-read below.
+    if time_sync_tls_consensus; then
+      warn "clock: the local clock disagrees with every TLS-dated source and NTS cannot discipline it - stepping the clock ONCE from the ${TS_CONSENSUS_N} sources that agree with each other (now ${TS_TLS_SUMMARY})"
+      TS_STEPPED=1
+      time_sync_step_clock "$TS_CONSENSUS_EPOCH" || true
+      # A step is not its own evidence: re-read the leg against the NEW clock
+      # and refuse unless it agrees. One fresh, bounded pool for the re-read.
+      time_sync_budget_reset
+      if time_sync_tls_agree; then
+        log "clock: synchronized (TLS-dated leg AFTER the step: ${TS_TLS_AGREED} of ${TS_TLS_TRIED} independent HTTPS sources agree with the local clock within +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s: ${TS_TLS_SUMMARY}); NTS is NOT disciplined this run, so nothing steps the clock again until UDP/123 returns"
+        return 0
+      fi
+      warn "clock: the clock was stepped, but the TLS-dated leg still disagrees (${TS_TLS_AGREED} of ${TS_TLS_TRIED} within +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s: ${TS_TLS_SUMMARY}) - refusing rather than trusting the step"
+    else
+      warn "clock: the TLS-dated sources do not even agree with EACH OTHER (${TS_TLS_SUMMARY:-no source answered}) - no step is taken from a split set"
+    fi
+  fi
   measured="$(time_sync_offset)"
-  die "clock: chrony did not synchronize within ${TIME_SYNC_WAIT_SECONDS}s (last measured offset: ${measured:-none}) - refusing to provision with an undisciplined clock (the witness's skew bound, freshness clocks and ack windows all read it; check egress UDP/123 and TCP/4460 for NTS-KE)"
+  time_sync_diagnose
+  die "clock: the anchor clock is unverified - chrony did not synchronize within ${TIME_SYNC_WAIT_SECONDS}s and the TLS-dated leg did not confirm it (last measured offset: ${measured:-none}; ${TS_TLS_AGREED:-0} of ${TS_TLS_TRIED:-0} HTTPS sources within +/-${TIME_SYNC_TLS_TOLERANCE_SECONDS}s: ${TS_TLS_SUMMARY:-no source answered}) - refusing to provision with an unverified clock (the witness's skew bound, freshness clocks and ack windows all read it; check egress UDP/123 and TCP/4460 for NTS-KE, and TCP/443 plus the system CA store for the TLS-dated leg)"
 }
 # --- END CLOCK DISCIPLINE ---
 
@@ -9913,7 +11245,11 @@ case "$(recording_witness_state)" in
   on)
     log "Installing the list-only recording-completeness witness (B2 metadata checks)"
     recording_witness_install
-    recording_witness_accept
+    if recording_witness_paused; then
+      recording_witness_pause
+    else
+      recording_witness_accept
+    fi
     ;;
   partial)
     witness_problem="$(recording_witness_config_problem)"

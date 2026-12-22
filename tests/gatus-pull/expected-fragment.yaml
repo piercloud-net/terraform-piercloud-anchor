@@ -35,6 +35,24 @@ endpoints:
             ALERT_TRIGGERED_OR_RESOLVED:
               TRIGGERED: "5"
               RESOLVED: "3"
+  - name: your piercloud (public chain)
+    group: pier
+    url: https://home.pier.piercloud.net/
+    interval: 60s
+    conditions:
+      - "[STATUS] == 302"
+      - "[BODY] == pat(*id.pier.piercloud.net/authorize*)"
+    client:
+      ignore-redirect: true
+    alerts:
+      - type: custom
+        failure-threshold: 3
+        send-on-resolved: true
+        provider-override:
+          placeholders:
+            ALERT_TRIGGERED_OR_RESOLVED:
+              TRIGGERED: "5"
+              RESOLVED: "3"
   - name: private (gate)
     group: pier
     url: https://teleport.pier.piercloud.net/web/login

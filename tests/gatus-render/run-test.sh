@@ -77,7 +77,11 @@ e="$(grep -nF -- "$END" "$PROVISION" | cut -d: -f1)"
 sed -n "$((b + 1)),$((e - 1))p" "$PROVISION" >"${WORK}/span.src"
 [ -s "${WORK}/span.src" ] || { printf 'FAIL extracted gatus span is empty\n'; exit 1; }
 has "span carries the role gate" "$(cat "${WORK}/span.src")" "ANCHOR_ROLE"
-has "span carries the platform row" "$(cat "${WORK}/span.src")" "name: platform"
+# Every row name is a QUOTED YAML scalar (#315/#317): an unquoted name carrying
+# a colon or a `#` (the paused witness row's, measured 2026-12-18) makes the
+# whole config.yaml invalid and Gatus refuses to start. The span-side needle is
+# quoted for the same reason the assertions below are.
+has "span carries the platform row" "$(cat "${WORK}/span.src")" 'name: \"platform\"'
 
 # Harness overrides: the same helpers 010 defines earlier, plus the config
 # path the span writes to (never the real /etc/gatus/config.yaml).
@@ -109,7 +113,10 @@ fixture_env() { # common fixture env; per-case vars are set by the case itself
 }
 
 block() { # $1 = endpoint name, $2 = config file -> that endpoint's YAML block
-  awk -v want="  - name: $1" '
+  # The name is a quoted scalar in the rendered config (#315/#317), so the
+  # matcher quotes it too: an unquoted needle would silently return nothing and
+  # every `has` on an empty block would be a vacuously green check.
+  awk -v want="  - name: \"$1\"" '
     $0 == want { inb = 1; print; next }
     inb && /^  - name: / { inb = 0; next }
     inb { print }
@@ -139,6 +146,20 @@ has "tenant: platform row present" "$platform_block" "url: https://platform.pier
 has "tenant: platform interval 60s" "$platform_block" "interval: 60s"
 has "tenant: platform status condition" "$platform_block" '[STATUS] == 200'
 lacks "tenant: platform row is monitor-only (no alerts)" "$platform_block" "alerts:"
+# Every rendered row name is a QUOTED YAML scalar (#315/#317). This is the
+# invariant the rest of this file (and every `block` lookup) is built on: an
+# unquoted name carrying a colon or a `#` makes the whole config.yaml invalid
+# and Gatus refuses to start (measured 2026-12-18). Pinned as a property of the
+# RENDER, so a row added without the quoting reds here with one clear line
+# instead of a page of lookups that find nothing.
+tenant_rows="$(grep -c '^  - name: ' "$CFG" || true)"
+tenant_quoted="$(grep -cE '^  - name: "[^"]*"$' "$CFG" || true)"
+if [ "${tenant_rows:-0}" -ge 3 ]; then
+  ok "tenant shape renders rows to quote (${tenant_rows})"
+else
+  bad "tenant shape renders rows to quote (got ${tenant_rows:-0}, the quote tooth would be vacuous)"
+fi
+is "every rendered row name is a quoted scalar" "${tenant_rows}" "${tenant_quoted}"
 has "tenant: skip-invalid-config-update present" "$(cat "$CFG")" "skip-invalid-config-update: true"
 has "tenant: ui default-sort-by group present" "$(cat "$CFG")" "default-sort-by: group"
 # (a2) the legacy `main` row is deleted outright: no shape renders it, and no
@@ -148,15 +169,20 @@ has "tenant: ui default-sort-by group present" "$(cat "$CFG")" "default-sort-by:
 # Anchored to the item line (r2 fold F3): a substring match on `name: main`
 # also fires on `maintenance`, `main-www` or any future row whose name merely
 # starts with it, and then reports something that is not true.
-is_re "main row is deleted from the tenant shape" "0" "$(cat "$CFG")" '^  - name: main$'
+is_re "main row is deleted from the tenant shape" "0" "$(cat "$CFG")" '^  - name: "main"$'
 # The builder tooth is anchored to the item text for the same reason, and is
 # proved NON-VACUOUS both ways: the deleted bytes match it, a longer name is
 # spared (a tooth that cannot fire is not a tooth).
-is_re "the span carries no main row builder" "0" "$(cat "${WORK}/span.src")" '- name: main([^a-z0-9_-]|$)'
+# The matcher tolerates the quote AND the escape, so it fires on both shapes a
+# resurrection can take in this file: pre-#315 unquoted (`- name: main`) and
+# current, inside the double-quoted shell string (`- name: \"main\"`).
+is_re "the span carries no main row builder" "0" "$(cat "${WORK}/span.src")" '- name: (\\")?main([^a-z0-9_-]|$)'
 is_re "main-row builder matcher matches the deleted bytes (non-vacuous)" "1" \
-  'ENDPOINTS_YAML="${ENDPOINTS_YAML}  - name: main' '- name: main([^a-z0-9_-]|$)'
+  'ENDPOINTS_YAML="${ENDPOINTS_YAML}  - name: main' '- name: (\\")?main([^a-z0-9_-]|$)'
+is_re "main-row builder matcher matches the quoted shape too (non-vacuous)" "1" \
+  'ENDPOINTS_YAML="${ENDPOINTS_YAML}  - name: \"main\"' '- name: (\\")?main([^a-z0-9_-]|$)'
 is_re "main-row builder matcher spares a longer name" "0" \
-  'ENDPOINTS_YAML="${ENDPOINTS_YAML}  - name: maintenance' '- name: main([^a-z0-9_-]|$)'
+  'ENDPOINTS_YAML="${ENDPOINTS_YAML}  - name: maintenance' '- name: (\\")?main([^a-z0-9_-]|$)'
 lacks "the span carries no main alert intent" "$(cat "${WORK}/span.src")" "alert_intent main"
 # (a2b) the row is banned by SHAPE, not only by name (r2 fold F2 + RT2). A row
 # RENAMED `slice` probing the same target passed the whole suite at 204dbf95,
@@ -213,7 +239,7 @@ has "operator: platform placeholders 5/3" "$platform_block" "RESOLVED: \"3\""
 # The operator shape is the one that pages: the deleted row must not be here
 # either, so a resurrection on the alerting shape is caught, not only on the
 # monitor-only one - by name and by shape.
-is_re "main row is deleted from the operator shape" "0" "$(cat "$CFG")" '^  - name: main$'
+is_re "main row is deleted from the operator shape" "0" "$(cat "$CFG")" '^  - name: "main"$'
 no_slice_target "operator shape" "$CFG"
 
 # ---- (b2) explicit tenant role + token header -----------------------------
@@ -246,8 +272,8 @@ yaml_ok "no-topic YAML parses" "$CFG"
 lacks "no-topic: no alerts anywhere" "$(cat "$CFG")" "alerts:"
 lacks "no-topic: no custom provider" "$(cat "$CFG")" "custom:"
 has "no-topic: warns instead of pushing" "$(cat "$CFG")" "No push channel"
-has "no-topic: platform row still rendered" "$(block platform "$CFG")" "name: platform"
-is_re "no-topic: main row is deleted" "0" "$(cat "$CFG")" '^  - name: main$'
+has "no-topic: platform row still rendered" "$(block platform "$CFG")" 'name: "platform"'
+is_re "no-topic: main row is deleted" "0" "$(cat "$CFG")" '^  - name: "main"$'
 no_slice_target "no-topic shape" "$CFG"
 
 # ---- (c2) console-fallback shape with a topic: zero alert sites -----------
@@ -257,7 +283,7 @@ export NTFY_TOPIC=pc-test-topic
 if render fallback_topic; then ok "console-fallback + topic renders"; else bad "console-fallback + topic renders"; fi
 has "fallback: zero stanzas names the configured channel" "$(cat "$WORK/fallback_topic/stderr.log")" "push channel configured; no alerting rows"
 lacks "fallback: does not claim no channel" "$(cat "$WORK/fallback_topic/stderr.log")" "no push channel configured"
-is_re "fallback: no main row" "0" "$(cat "$WORK/fallback_topic/config.yaml")" '^  - name: main$'
+is_re "fallback: no main row" "0" "$(cat "$WORK/fallback_topic/config.yaml")" '^  - name: "main"$'
 no_slice_target "console-fallback shape" "$WORK/fallback_topic/config.yaml"
 
 # ---- (d) fail-closed role gate -------------------------------------------
@@ -280,7 +306,7 @@ if render main_pair_tenant; then ok "main= pair renders as an ordinary tenant pa
 has "main= pair keeps its url" "$(block main "$WORK/main_pair_tenant/config.yaml")" "url: https://example.org/health"
 has "main= pair is class 4 (native provider)" "$(block main "$WORK/main_pair_tenant/config.yaml")" "type: ntfy"
 lacks "main= pair is not class 5 (no bridge)" "$(block main "$WORK/main_pair_tenant/config.yaml")" "type: custom"
-is "main= pair renders exactly one row named main" "1" "$(grep -c '^  - name: main$' "$WORK/main_pair_tenant/config.yaml" || true)"
+is "main= pair renders exactly one row named main" "1" "$(grep -c '^  - name: "main"$' "$WORK/main_pair_tenant/config.yaml" || true)"
 
 # (e3) the ALIAS GATE (#291 r2 fold, red-team RT1). Deleting the `main` row
 # also deleted the render's only fail-closed check on TENANT_USER, and the
@@ -316,7 +342,7 @@ alias_refused blank "   "
 fixture_env
 export TENANT_USER=""
 if render alias_set_empty; then ok "set-but-empty TENANT_USER keeps the console fallback"; else bad "set-but-empty TENANT_USER keeps the console fallback"; fi
-has "set-but-empty alias still renders the platform row" "$(block platform "$WORK/alias_set_empty/config.yaml")" "name: platform"
+has "set-but-empty alias still renders the platform row" "$(block platform "$WORK/alias_set_empty/config.yaml")" 'name: "platform"'
 no_slice_target "set-but-empty alias shape" "$WORK/alias_set_empty/config.yaml"
 # The gate sits on the RAW value, so the sanitizer cannot widen it, and it
 # sits BEFORE the derivation that turns the alias into a hostname (a gate
@@ -393,9 +419,9 @@ export STATUS_PULLER=on NTFY_TOPIC=pc-test-topic ANCHOR_ROLE=operator \
 if render puller_mode; then ok "puller-mode shape renders"; else bad "puller-mode shape renders"; fi
 CFG="$WORK/puller_mode/config.yaml"
 yaml_ok "puller-mode YAML parses" "$CFG"
-is_re "puller mode: no main row" "0" "$(cat "$CFG")" '^  - name: main$'
+is_re "puller mode: no main row" "0" "$(cat "$CFG")" '^  - name: "main"$'
 no_slice_target "puller-mode shape" "$CFG"
-lacks "puller mode: no platform row" "$(cat "$CFG")" "- name: platform"
+lacks "puller mode: no platform row" "$(cat "$CFG")" '- name: "platform"'
 lacks "puller mode: no GATUS_ENDPOINTS rows" "$(cat "$CFG")" "blog"
 has "puller mode: tang row survives" "$(block "tang (via Caddy)" "$CFG")" "url: http://hostanchor/adv"
 is "puller mode: tang carries exactly one group: anchor" "1" "$(block "tang (via Caddy)" "$CFG" | grep -cE '^    group: anchor$' || true)"
