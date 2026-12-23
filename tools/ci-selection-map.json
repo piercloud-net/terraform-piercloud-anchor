@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "about": [
+    "The path-to-job map for pc-host's tools/ci-select.sh (pc-host #1286: the one CI runner lives in",
+    "pc-host; this repo supplies data and job bodies only). Every job reads the whole tree today,",
+    "so the map is the fail-closed list plus the tree marker for every job: selection is operational",
+    "but skips nothing. Real per-job path sets are a follow-up. piercloud-net/terraform-piercloud-anchor, 2026-12-23."
+  ],
+  "fail-closed": [
+    {
+      "kind": "file",
+      "path": "tools/ci-jobs.sh",
+      "why": "the job table and the job bodies"
+    },
+    {
+      "kind": "file",
+      "path": "tools/ci-selection-map.json",
+      "why": "this map"
+    },
+    {
+      "kind": "file",
+      "path": "docs/verification.md",
+      "why": "the repo file the helper reads (its blocks are the gate's input)"
+    }
+  ],
+  "jobs": [
+    {
+      "job": "tofu-fmt",
+      "why": "tofu fmt reads every .tf file in the tree, examples/ included.",
+      "reads": [
+        {
+          "kind": "tree"
+        }
+      ]
+    },
+    {
+      "job": "shell",
+      "why": "bash -n reads every tracked .sh file.",
+      "reads": [
+        {
+          "kind": "tree"
+        }
+      ]
+    }
+  ]
+}
