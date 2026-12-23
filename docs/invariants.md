@@ -33,10 +33,23 @@ The hard invariants of this module (review blockers — a PR breaking any of the
 > NTP server or pool is configured**, so no unauthenticated clock source exists
 > to fall back on. When NTS has not synchronized, it also reads a
 > **TLS-verified `Date` header** over TCP/443 from three unrelated HTTPS
-> operators (Google, Cloudflare, Apple) — a *verification* leg that decides
-> whether the CLOCK is wrong or only the NTS path, never a clock source: no
-> plaintext NTP, no `settimeofday`, and the gate still refuses unless two of
-> the three agree within 2 s. Admin
+> operators (Google, Apple, Debian/SPI) — a *verification* leg that decides
+> whether the CLOCK is wrong or only the NTS path, and the gate refuses unless
+> two of the three agree within 2 s. Since the **2026-12-16 owner ruling** that
+> leg may also **step the clock**, and the scope of the step is the invariant:
+> it happens only in that fallback path (NTS could not discipline the clock),
+> only from the consensus of **two sources that agree with each other** and
+> never from one, **once per run**, and the gate does not trust its own step —
+> it re-reads the leg against the new clock and refuses unless two sources now
+> agree. The RTC is written best-effort afterwards. Still absent, and still part
+> of the invariant: **no plaintext NTP server or pool**, so there is never an
+> unauthenticated time source, and nothing outside this one bounded step sets
+> the clock — chrony disciplines it and `systemd-timesyncd` is masked, so no
+> package action can restore a second owner. Disclosed residual: with NTS
+> blocked the box has no clock source at all between dispatches, so it drifts
+> with the hardware until one; the witness reports `clock-skew` /
+> `clock-unverified` (see `security-posture.md` and
+> `recording-witness.md#the-anchor-clock-281`). Admin
 > of the anchor itself is **dispatch-only** (per-run approved runs; re-entry
 > per-event via SCP password-reset + re-dispatch; netcup console/rescue as
 > last resort). No standing SSH keys exist anywhere. *You administer the anchor;
