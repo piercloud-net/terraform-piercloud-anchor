@@ -12,7 +12,10 @@
 #   (e) the TOTP path computes a code from the seed — an item carries a SEED, and
 #       typing it as-is is "Invalid authenticator code" (measured 2026-12-19) —
 #       checked against the RFC 6238 vector at a pinned clock;
-#   (f) an absent totp seed is not an error (a login without a second factor).
+#   (f) an absent totp seed is not an error (a login without a second factor);
+#   (g) the page must carry the exact code the run was given: a matching code
+#       proceeds down the same path, a different one refuses BEFORE the password
+#       field, and a call path without --expect-code refuses before pm.sh is asked.
 #
 # The steering rule this exists under (no-bw-read-in-helper, 2026-12-19) forbids
 # a helper reading the vault: so the harness proves the VALUES never leave the
@@ -64,7 +67,7 @@ FIXTURE="${WORK}/pc-host-old"
 mkdir -p "${FIXTURE}/tools"
 printf '#!/usr/bin/env bash\n# an older copy: get/fields/merge only\nexit 0\n' >"${FIXTURE}/tools/pm.sh"
 rc=0; out="$(PC_HOST_DEV_DIR="$FIXTURE" PC_MERGE_CLONE_ROOT="${WORK}/nope" "$SH" \
-  "https://www.servercontrolpanel.de/realms/scp/device?user_code=X" 2>&1)" || rc=$?
+  "https://www.servercontrolpanel.de/realms/scp/device?user_code=X" --expect-code X 2>&1)" || rc=$?
 is "a pm.sh without names/--item is refused" "2" "$rc"
 has "and the refusal names the missing verbs" "$out" "names/--item verbs"
 
@@ -102,7 +105,7 @@ export PM_STUB_LOG="${WORK}/records/calls.log"
 URL="https://www.servercontrolpanel.de/realms/scp/device?user_code=ABCD-EFGH"
 mkdir -p "${WORK}/tmpdir"
 rc=0; out="$(TMPDIR="${WORK}/tmpdir" PC_HOST_DEV_DIR="$STUB" PC_MERGE_CLONE_ROOT="${WORK}/nope" \
-  ANCHOR_APPROVE_CDP_BASE="http://127.0.0.1:1" "$SH" "$URL" 2>&1)" || rc=$?
+  ANCHOR_APPROVE_CDP_BASE="http://127.0.0.1:1" "$SH" "$URL" --expect-code ABCD-EFGH 2>&1)" || rc=$?
 is "the browser being unreachable is a failure, not a silent green" "1" "$rc"
 has "the failure names the CDP call it could not make" "$out" "Traceback"
 for sentinel in SENTINEL-USER-6ch SENTINEL-PW; do
@@ -120,17 +123,33 @@ servercontrolpanel.de totp" "$(cat "$PM_STUB_LOG")"
 leftovers="$(find "${WORK}/tmpdir" -mindepth 1 -maxdepth 2 2>/dev/null | wc -l || true)"
 is "no credential file is left behind (the private TMPDIR is empty)" "0" "$leftovers"
 
+# (g1) a call path without --expect-code is refused by the usage line, and pm.sh
+# is never asked for a credential: the check is before every read.
+rc=0; out="$(PM_STUB_LOG="${WORK}/records/nocode.log" PC_HOST_DEV_DIR="$STUB" \
+  PC_MERGE_CLONE_ROOT="${WORK}/nope" "$SH" "$URL" 2>&1)" || rc=$?
+is "a run without --expect-code is refused" "2" "$rc"
+has "and the refusal is the usage line naming the flag" "$out" "--expect-code <USER_CODE>"
+is "and pm.sh is never asked for a credential" "0" \
+  "$(if [ -s "${WORK}/records/nocode.log" ]; then wc -l <"${WORK}/records/nocode.log"; else echo 0; fi)"
+
+# the same flag with the = spelling is the same run.
+rc=0; out="$(PM_STUB_LOG="${WORK}/records/equals.log" PC_HOST_DEV_DIR="$STUB" \
+  PC_MERGE_CLONE_ROOT="${WORK}/nope" ANCHOR_APPROVE_CDP_BASE="http://127.0.0.1:1" \
+  "$SH" "$URL" --expect-code=ABCD-EFGH 2>&1)" || rc=$?
+is "the --expect-code= spelling reaches the same browser step" "1" "$rc"
+
 # an absent totp seed is not an error: the same path minus the seed still runs
 STUB2="${WORK}/pc-host-dev-noseed"
 mkdir -p "${STUB2}/tools"
 sed 's|  totp) printf .*||' "${STUB}/tools/pm.sh" >"${STUB2}/tools/pm.sh"
 chmod +x "${STUB2}/tools/pm.sh"
 rc=0; out="$(PC_HOST_DEV_DIR="$STUB2" PC_MERGE_CLONE_ROOT="${WORK}/nope" \
-  ANCHOR_APPROVE_CDP_BASE="http://127.0.0.1:1" "$SH" "$URL" 2>&1)" || rc=$?
+  ANCHOR_APPROVE_CDP_BASE="http://127.0.0.1:1" "$SH" "$URL" --expect-code ABCD-EFGH 2>&1)" || rc=$?
 is "a login without a second factor still reaches the browser step" "1" "$rc"
 lacks "and no seed claim is made" "$out" "TOTP seed"
 rc=0; out="$(PC_HOST_DEV_DIR="$STUB" PC_MERGE_CLONE_ROOT="${WORK}/nope" \
-  ANCHOR_APPROVE_CDP_BASE="http://127.0.0.1:1" "$SH" "$URL" --item "other.item" 2>&1)" || rc=$?
+  ANCHOR_APPROVE_CDP_BASE="http://127.0.0.1:1" "$SH" "$URL" --expect-code ABCD-EFGH \
+  --item "other.item" 2>&1)" || rc=$?
 is "an item the store does not hold is refused" "1" "$rc"
 has "the refusal names 'pm.sh names' as the way to get the exact name" "$out" "pm.sh names"
 
@@ -167,7 +186,96 @@ lacks "the approver has no Bitwarden call" "$(cat "$PY")" "bw "
 lacks "the wrapper never calls bw" "$("$SH" --help 2>&1; cat "$SH")" "bw get"
 has "the wrapper resolves through pm.sh get --to" "$(cat "$SH")" 'get --item "$item" username --to'
 
-# (g) CI wiring
+# (g2) the driver binds the page to the code it was given, BEFORE a credential
+# is typed: a matching page proceeds through sign-in and consent; a page carrying
+# a different code exits 2 with the password field untouched. The browser is a
+# stub, so this needs no websocket-client and no network.
+code_receipt="$(python3 - "$PY" "${WORK}" <<'PYEOF'
+import contextlib, importlib.util, io, os, sys
+sys.dont_write_bytecode = True
+path, work = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("approve", path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+password = "SENTINEL-PW-code"
+user_file = os.path.join(work, "code-user")
+password_file = os.path.join(work, "code-password")
+with open(user_file, "w", encoding="utf-8") as handle:
+    handle.write("SENTINEL-USER-code\n")
+with open(password_file, "w", encoding="utf-8") as handle:
+    handle.write(password + "\n")
+
+
+class FakeTab:
+    """The two pages that matter: the landing card, then the consent result."""
+
+    def __init__(self, landing):
+        self.text = landing
+        self.typed = []
+
+    def send(self, method, **params):
+        return {}
+
+    def js(self, expr):
+        if expr == "document.readyState":
+            return "complete"
+        if expr == "location.pathname":
+            return "/realms/scp/device"
+        if expr == "document.title":
+            return "Device Login"
+        if "document.body ? document.body.innerText" in expr:
+            return self.text
+        if "el.value" in expr:                       # fill(): record what was typed
+            self.typed.append(expr)
+            return True
+        if expr.startswith("!!document.querySelector('#username')"):
+            return True
+        if expr.startswith("!!document.querySelector('input[name=totp]"):
+            return False
+        if "filter(b =>" in expr:                    # the Yes control
+            self.text = "Device Login Successful\nYou may close this window."
+            return "clicked:Yes"
+        if "querySelector('#kc-login').click()" in expr:
+            self.text = "Do you grant these access privileges?\nYes No"
+            return True
+        return None
+
+
+def run(landing, expect):
+    made = {}
+
+    def factory(_page):
+        made["tab"] = FakeTab(landing)
+        return made["tab"]
+
+    mod.Tab = factory
+    mod.new_tab = lambda _url: {"webSocketDebuggerUrl": "ws://unused"}
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = mod.main(["--expect-code", expect,
+                       "https://www.servercontrolpanel.de/realms/scp/device?user_code=" + expect,
+                       user_file, password_file])
+    tab = made.get("tab")
+    typed = bool(tab) and any(password in e for e in tab.typed)
+    return rc, typed, out.getvalue() + err.getvalue()
+
+
+rc, typed, _ = run("Device Login\nDevice code: ABCD-EFGH\n"
+                   "Do you grant these access privileges?", "ABCD-EFGH")
+print("MATCH rc=%s password_typed=%s" % (rc, int(typed)))
+rc, typed, said = run("Device Login\nDevice code: ZZZZ-YYYY\n"
+                      "Do you grant these access privileges?", "ABCD-EFGH")
+print("MISMATCH rc=%s password_typed=%s names_code=%s"
+      % (rc, int(typed), int("ABCD-EFGH" in said or "ZZZZ-YYYY" in said)))
+PYEOF
+)"
+has "a matching code proceeds through sign-in and consent" \
+  "$code_receipt" "MATCH rc=0 password_typed=1"
+has "a different code refuses with exit 2 before the password field" \
+  "$code_receipt" "MISMATCH rc=2 password_typed=0 names_code=0"
+
+# (h) CI wiring
 has "CI runs this harness" "$(cat "$CI")" "tests/anchor-approve/run-test.sh"
 
 printf '\n%s passed, %s failed\n' "$pass" "$fail"

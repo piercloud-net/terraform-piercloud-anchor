@@ -7,7 +7,14 @@ script has no Bitwarden code in it at all (the 2026-12-19 steering rule
 resolves them through the repo's own tooling (pc-host `tools/pm.sh get ... --to`)
 and deletes them when this returns.
 
-  anchor-approve.py <device-url> <username-file> <password-file> [<totp-file>]
+  anchor-approve.py --expect-code <USER_CODE> <device-url> <username-file>
+                   <password-file> [<totp-file>]
+
+--expect-code is the run's own device user_code. SCP device codes are free to
+request, so before ANY credential is typed this reads the landed page and
+refuses exit 2 unless the page carries exactly that code - the consent step
+may only consent to the run that dispatched it. Neither code is printed in
+full; the refusal says only whether they match.
 
 What it prints: the page's own words, the form's character COUNTS, and one
 VERDICT line. Never a value, never the code, never a cookie.
@@ -24,6 +31,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import struct
 import sys
 import time
@@ -103,6 +111,46 @@ def totp_code(seed):
     return "%06d" % (code % 1000000)
 
 
+USAGE = ("usage: anchor-approve.py --expect-code <USER_CODE> <device-url> "
+         "<username-file> <password-file> [<totp-file>]")
+
+
+def split_args(argv):
+    """Peel --expect-code off argv; the credential files stay positional."""
+    expect = ""
+    rest = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--expect-code":
+            if i + 1 >= len(argv):
+                return rest, ""
+            expect = argv[i + 1]
+            i += 2
+        elif arg.startswith("--expect-code="):
+            expect = arg.split("=", 1)[1]
+            i += 1
+        else:
+            rest.append(arg)
+            i += 1
+    return rest, expect
+
+
+def code_on_page(text, expect):
+    """True when the page shows THIS code, not a longer code sharing its prefix.
+
+    SCP prints the code hyphenated ("ABCD-EFGH"); the separator is display, so a
+    hyphen or space between characters is tolerated. An adjacent alphanumeric is
+    not: "XABCD-EFGH" and "ABCD-EFGHX" are somebody else's code.
+    """
+    chars = [c for c in (expect or "").strip().upper() if c.isalnum()]
+    if not chars:
+        return False
+    body = r"[-\s]?".join(re.escape(c) for c in chars)
+    pattern = r"(?<![A-Z0-9-])" + body + r"(?![A-Z0-9-])"
+    return re.search(pattern, text or "", re.I) is not None
+
+
 def read_value(path):
     """One credential from the file pm.sh wrote. "" when the file is absent."""
     if not path:
@@ -133,8 +181,9 @@ def fill(tab, selector, value):
 
 
 def main(argv):
-    if len(argv) < 3:
-        print(__doc__.strip().splitlines()[0], file=sys.stderr)
+    argv, expect = split_args(argv)
+    if len(argv) < 3 or not expect:
+        print(USAGE, file=sys.stderr)
         return 2
     url = argv[0]
     user = read_value(argv[1])
@@ -152,6 +201,18 @@ def main(argv):
     tab.send("Emulation.setDeviceMetricsOverride", width=1280, height=900,
              deviceScaleFactor=1, mobile=False)
     wait_complete(tab, "landed on")
+
+    # BIND THE PAGE TO THE RUN BEFORE ANY CREDENTIAL IS TYPED. The URL came from
+    # outside this process; only the code the caller was given says whose run it
+    # is. Refuse without naming either code in full.
+    landed = tab.js("document.body ? document.body.innerText : ''") or ""
+    matched = code_on_page(landed, expect)
+    print("device code on the page: %s" % ("matches the run" if matched else "does not match the run"))
+    if not matched:
+        print("REFUSED: the page does not carry the code this run was given - "
+              "not typing a credential for another run's device code",
+              file=sys.stderr)
+        return 2
 
     if tab.js("!!document.querySelector('#username')"):
         fill(tab, "#username", user)
@@ -203,8 +264,9 @@ def main(argv):
         final = tab.js("document.body ? document.body.innerText : ''") or ""
         print("---- after consent ----")
         print(final[:800])
-        ok = ("Device Login Successful" in final or "successfully" in final.lower()
-              or "granted" in final.lower())
+        # The page's exact rendered success string (proved by the browser
+        # approver): not "granted", not any sentence containing "successfully".
+        ok = "Device Login Successful" in final
         print("VERDICT:", "APPROVED" if ok else "not confirmed")
         return 0 if ok else 1
     print("VERDICT: no consent card on the page (neither the grant card nor the status page)")
