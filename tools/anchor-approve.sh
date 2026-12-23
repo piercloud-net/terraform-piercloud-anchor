@@ -3,7 +3,7 @@
 # sanctioned way (owner ruling 2026-12-18: agents do this, never Pier; steering
 # rule no-bw-read-in-helper, 2026-12-19: no helper reads the vault itself).
 #
-#   tools/anchor-approve.sh <device-url> [--item "<exact item name>"]
+#   tools/anchor-approve.sh <device-url> --expect-code <USER_CODE> [--item "<exact item name>"]
 #
 # What it does: resolves the operator login through pc-host's own tooling —
 # "tools/pm.sh names <term>" for the exact item name, then
@@ -22,16 +22,29 @@
 # Choosing the login: --item is the exact name "pm.sh names" printed. The default
 # is the operator's netcup account item, because that is the login the SCP device
 # flow asks for.
+#
+# --expect-code is REQUIRED and is the run's own user_code: SCP device codes are
+# free to request, so a URL alone is not a claim about who dispatched it. The
+# driver reads the page before typing anything and refuses (exit 2) unless the
+# page carries exactly that code; it never prints either code in full.
 set -euo pipefail
 
-USAGE='usage: anchor-approve.sh <device-url> [--item "<exact item name>"]'
+USAGE='usage: anchor-approve.sh <device-url> --expect-code <USER_CODE> [--item "<exact item name>"]'
 case "${1:-}" in ""|-h|--help) printf '%s\n' "$USAGE" >&2; exit 2 ;; esac
 url="$1"; shift
 item="servercontrolpanel.de"
+expect_code=""
 while (( $# )); do
   case "$1" in
     --item) item="${2:-}"; shift 2 ;;
     --item=*) item="${1#--item=}"; shift ;;
+    --expect-code)
+      if (( $# < 2 )); then
+        printf 'anchor-approve: --expect-code needs the user_code of the run\n' >&2
+        printf '%s\n' "$USAGE" >&2; exit 2
+      fi
+      expect_code="$2"; shift 2 ;;
+    --expect-code=*) expect_code="${1#--expect-code=}"; shift ;;
     *) printf 'anchor-approve: unexpected argument %q\n' "$1" >&2; printf '%s\n' "$USAGE" >&2; exit 2 ;;
   esac
 done
@@ -42,6 +55,17 @@ done
 case "$url" in
   https://www.servercontrolpanel.de/realms/scp/device*) ;;
   *) printf 'anchor-approve: refusing %s - not the SCP device-flow URL (https://www.servercontrolpanel.de/realms/scp/device...)\n' "${url%%\?*}" >&2; exit 2 ;;
+esac
+
+# The code is the run's identity: refuse to spend a credential without one, and
+# refuse a value that is not a user code at all. Never echo the value.
+if [ -z "$expect_code" ]; then
+  printf 'anchor-approve: --expect-code <USER_CODE> is required: the consent page must carry the code this run was given\n' >&2
+  printf '%s\n' "$USAGE" >&2
+  exit 2
+fi
+case "$expect_code" in
+  *[!A-Za-z0-9-]*) printf 'anchor-approve: refusing --expect-code: not a user code\n' >&2; exit 2 ;;
 esac
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -85,4 +109,5 @@ if ! "$pm" get --item "$item" totp --to "$tmp/totp" 2>/dev/null; then rm -f "$tm
 command -v python3 >/dev/null 2>&1 || { printf 'anchor-approve: python3 is required\n' >&2; exit 2; }
 totp_arg=""
 [ -f "$tmp/totp" ] && totp_arg="$tmp/totp"
-python3 "$here/anchor-approve.py" "$url" "$tmp/username" "$tmp/password" "$totp_arg"
+python3 "$here/anchor-approve.py" --expect-code "$expect_code" \
+  "$url" "$tmp/username" "$tmp/password" "$totp_arg"
