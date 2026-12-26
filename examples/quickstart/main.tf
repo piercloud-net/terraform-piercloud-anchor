@@ -15,7 +15,7 @@ terraform {
     # (upstream rixlhq/terraform-provider-netcup PR #47).
     netcup = {
       source  = "rixlhq/netcup"
-      version = ">= 2.1.1, < 3.0.0"
+      version = "< 4.0.0"
     }
   }
 }
